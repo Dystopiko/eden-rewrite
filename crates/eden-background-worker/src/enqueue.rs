@@ -75,10 +75,22 @@ where
 
     /// Identifies the operation this job belongs to, such as the ID of the record it acts on.
     ///
+    /// Use it when the code that enqueues the job can run more than once for the same operation,
+    /// such as an API request the client retries or an event that is delivered twice. Pass a value
+    /// that is the same on every retry, for example `"challenge-42"` or the request's
+    /// `Idempotency-Key`. A random value defeats the purpose.
+    ///
     /// While a job with the same queue, job type, and operation ID is still in the table, whether
-    /// pending, running, or failed, [`execute`](Enqueue::execute) inserts nothing. Retrying the
-    /// request that enqueues the job therefore does not duplicate it. A job is deleted when it
-    /// succeeds, so its operation ID can be used again after that.
+    /// pending, running, or failed, [`execute`](Enqueue::execute) inserts nothing and returns
+    /// `None`. Retrying the request that enqueues the job therefore does not duplicate it.
+    ///
+    /// The check has these limits:
+    ///
+    /// - A job is deleted when it succeeds, so its operation ID can be used again after that. A
+    ///   failed job stays in the table and keeps its ID reserved.
+    /// - The job's data is not compared. A repeat with different data is dropped.
+    /// - It only prevents duplicate enqueues. A job can still run twice after a lease expires, so
+    ///   its `run` method must be idempotent.
     pub fn operation_id(mut self, operation_id: &'a str) -> Self {
         self.operation_id = Some(operation_id);
         self

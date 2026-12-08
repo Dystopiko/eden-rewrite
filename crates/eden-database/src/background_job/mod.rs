@@ -36,6 +36,10 @@ pub struct BackgroundJob {
     pub queue: String,
     pub job_type: String,
     pub payload: serde_json::Value,
+
+    /// Identifies the logical operation the job belongs to, as given to [`insert`].
+    ///
+    /// It is null for jobs enqueued without one.
     pub operation_id: Option<String>,
     pub status: BackgroundJobStatus,
     pub priority: i16,
@@ -51,6 +55,7 @@ pub struct BackgroundJob {
 
     /// Error of the most recent failed attempt.
     pub last_error: Option<String>,
+
     pub created_at: DateTime<Utc>,
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -63,7 +68,16 @@ pub struct NewBackgroundJob<'a> {
     pub job_type: &'a str,
     pub payload: &'a serde_json::Value,
 
-    /// Identifies the logical operation behind this job. See [`insert`] for how it deduplicates.
+    /// Identifies the logical operation behind this job, so a retry of that operation does not
+    /// enqueue the job again.
+    ///
+    /// Use a value that is stable across retries and unique to the operation, such as the ID of
+    /// the record the job acts on (`"challenge-42"`) or a client's `Idempotency-Key`. A random
+    /// value defeats the purpose, because each retry would generate a new one. Use `None` when
+    /// running the job twice is harmless.
+    ///
+    /// The value is limited to 255 bytes by the `operation_id` column. [`insert`] describes how
+    /// the ID deduplicates and where that stops.
     pub operation_id: Option<&'a str>,
 
     /// Jobs with a higher priority are claimed first.
@@ -102,8 +116,24 @@ struct InsertedId {
 /// Inserts a job and returns its ID.
 ///
 /// Returns `None` without inserting when a job with the same queue, job type, and operation ID is
-/// still in the table, whatever its status. A job is deleted when it succeeds, so its operation ID
-/// can be used again afterwards. Jobs without an operation ID never conflict.
+/// still in the table, whatever its status. This is how a retried request avoids enqueueing its
+/// job twice: the first attempt inserts the job, and each repeat gets `None`. If the first
+/// attempt's transaction rolled back, its job never existed, so the retry inserts it.
+///
+/// The deduplication is a unique constraint on `(queue, job_type, operation_id)`, so it also holds
+/// between concurrent callers. It has these limits:
+///
+/// - Jobs without an operation ID never conflict, because null values are distinct in a unique
+///   constraint.
+/// - A job is deleted when it succeeds, so its operation ID can be used again afterwards. A failed
+///   job stays in the table and keeps its operation ID reserved.
+/// - The payload is not compared. A repeat with different data is dropped, and the stored job
+///   keeps its original payload.
+/// - It does not stop a job from running twice. Delivery is at least once, so jobs still have to
+///   be idempotent.
+///
+/// `None` carries no information about the existing job. Use [`find`] with the original ID if you
+/// need its state.
 pub fn insert(conn: &mut PgConnection, job: &NewBackgroundJob<'_>) -> QueryResult<Option<Uuid>> {
     sql_query(
         "INSERT INTO background_jobs (id, queue, job_type, payload, operation_id, priority, run_at)
