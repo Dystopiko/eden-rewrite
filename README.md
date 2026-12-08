@@ -12,7 +12,8 @@ players in Dystopia, and its new architecture in **Eden v3** will hopefully last
 
 Eden System and its crates are licensed under the [GNU Affero General Public License v3.0](LICENSE.txt),
 except for [`eden-signals`](crates/eden-signals) and [`erased-report`](crates/erased-report), which
-are all licensed under the [MIT License](crates/eden-signals/LICENSE.txt).
+are both licensed under the MIT License (see [`eden-signals/LICENSE.txt`](crates/eden-signals/LICENSE.txt)
+and [`erased-report/LICENSE.txt`](crates/erased-report/LICENSE.txt)).
 
 ## Issues
 
