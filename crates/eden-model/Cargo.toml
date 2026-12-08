@@ -10,6 +10,7 @@ eden-database = { path = "../eden-database" }
 bon = { workspace = true }
 chrono = { workspace = true }
 diesel = { workspace = true }
+diesel-async = { workspace = true }
 error-stack = { workspace = true }
 hex = { workspace = true }
 ipnet = { workspace = true }
@@ -23,6 +24,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 eden-test-harness = { path = "../eden-test-harness" }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

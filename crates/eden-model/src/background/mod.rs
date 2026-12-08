@@ -9,6 +9,7 @@ use diesel::{
     prelude::*,
     sql_types::Timestamptz,
 };
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use eden_database::functions::interval_secs;
 use eden_database::schema::background_jobs;
 use eden_database::{enums::BackgroundJobStatus, functions::coalesce};
@@ -75,11 +76,12 @@ impl BackgroundJob {
     /// Finds a job by its own `id` (or UUID).
     ///
     /// Returns [`None`], if it does not exist in the database.
-    pub fn find(conn: &mut PgConnection, id: Uuid) -> QueryResult<Option<Self>> {
+    pub async fn find(conn: &mut AsyncPgConnection, id: Uuid) -> QueryResult<Option<Self>> {
         background_jobs::table
             .filter(background_jobs::id.eq(id))
             .select(BackgroundJob::as_returning())
             .get_result(conn)
+            .await
             .optional()
     }
 
@@ -93,8 +95,8 @@ impl BackgroundJob {
     /// The claim marks the job running, increments `attempts`, and sets `expected_finish_time` to
     /// `timeout` from the database's current time. Rows locked by a concurrent claim are skipped,
     /// so two workers never claim the same job at once.
-    pub fn claim_next(
-        conn: &mut PgConnection,
+    pub async fn claim_next(
+        conn: &mut AsyncPgConnection,
         keys: &[&str],
         timeout: Duration,
     ) -> QueryResult<Option<Self>> {
@@ -146,6 +148,7 @@ impl BackgroundJob {
             ))
             .returning(BackgroundJob::as_returning())
             .get_result(conn)
+            .await
             .optional()
     }
 
@@ -157,7 +160,11 @@ impl BackgroundJob {
     ///
     /// Returns `false` if the job is already marked completed, not running, past
     /// its expected finish time, claimed again since `attempts`, or does not exist.
-    pub fn complete(conn: &mut PgConnection, id: Uuid, attempts: i32) -> QueryResult<bool> {
+    pub async fn complete(
+        conn: &mut AsyncPgConnection,
+        id: Uuid,
+        attempts: i32,
+    ) -> QueryResult<bool> {
         let condition = background_jobs::status
             .eq(BackgroundJobStatus::Running)
             .and(background_jobs::id.eq(id))
@@ -173,6 +180,7 @@ impl BackgroundJob {
                 background_jobs::updated_at.eq(now),
             ))
             .execute(conn)
+            .await
             .map(|rows| rows == 1)
     }
 
@@ -183,8 +191,8 @@ impl BackgroundJob {
     ///
     /// Returns `false` if the job is not running, claimed again since `attempts`, or does not
     /// exist.
-    pub fn fail(
-        conn: &mut PgConnection,
+    pub async fn fail(
+        conn: &mut AsyncPgConnection,
         id: Uuid,
         attempts: i32,
         error: &str,
@@ -203,6 +211,7 @@ impl BackgroundJob {
                 background_jobs::updated_at.eq(now),
             ))
             .execute(conn)
+            .await
             .map(|rows| rows == 1)
     }
 
@@ -210,7 +219,10 @@ impl BackgroundJob {
     ///
     /// Each key has the form `<queue>.<job_type>`, the same form `queue_job_key` builds.
     /// Jobs whose queue and type match no key are left out of every count.
-    pub fn aggregates(conn: &mut PgConnection, keys: &[&str]) -> QueryResult<QueueAggregates> {
+    pub async fn aggregates(
+        conn: &mut AsyncPgConnection,
+        keys: &[&str],
+    ) -> QueryResult<QueueAggregates> {
         let is_pending = background_jobs::status
             .eq(BackgroundJobStatus::Scheduled)
             .and(background_jobs::run_at.le(now));
@@ -236,6 +248,7 @@ impl BackgroundJob {
                 count(background_jobs::id).aggregate_filter(is_hanged),
             ))
             .get_result(conn)
+            .await
     }
 }
 
@@ -278,7 +291,7 @@ impl<'a> NewBackgroundJob<'a> {
     ///
     /// `None` carries no information about the existing job. Use [`BackgroundJob::find`] with the
     /// original ID if you need to get its current state.
-    pub fn execute(&self, conn: &mut PgConnection) -> QueryResult<Option<Uuid>> {
+    pub async fn execute(&self, conn: &mut AsyncPgConnection) -> QueryResult<Option<Uuid>> {
         let run_at = coalesce(self.run_at, now);
         diesel::insert_into(background_jobs::table)
             .values((
@@ -298,6 +311,7 @@ impl<'a> NewBackgroundJob<'a> {
             .do_nothing()
             .returning(background_jobs::id)
             .get_result::<Uuid>(conn)
+            .await
             .optional()
     }
 }

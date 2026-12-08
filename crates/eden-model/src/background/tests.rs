@@ -1,5 +1,6 @@
 use chrono::{TimeDelta, Utc};
-use diesel::prelude::*;
+use diesel::{ExpressionMethods, QueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection};
 use eden_database::enums::BackgroundJobStatus;
 use eden_database::schema::background_jobs;
 use eden_test_harness::database::TestDatabase;
@@ -13,18 +14,20 @@ use crate::timestamp::Timestamp;
 const KEYS: &[&str] = &["default.ping"];
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-#[test]
-fn test_insert_fresh_job() {
+#[tokio::test]
+async fn test_insert_fresh_job() {
     let db = TestDatabase::new();
 
-    let mut conn = db.connect();
+    let mut conn = db.connect_async().await;
     let payload = json!({ "hello": "world" });
     let id = new_job(&payload, None)
         .execute(&mut conn)
+        .await
         .unwrap()
         .expect("job should be inserted");
 
     let job = BackgroundJob::find(&mut conn, id)
+        .await
         .unwrap()
         .expect("job should be inserted");
 
@@ -34,44 +37,50 @@ fn test_insert_fresh_job() {
     assert_eq!(job.expected_finish_time, None);
 }
 
-#[test]
-fn test_insert_skips_repeated_operation_id() {
+#[tokio::test]
+async fn test_insert_skips_repeated_operation_id() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
+
+    let mut conn = db.connect_async().await;
     let payload = json!({});
 
     let first = new_job(&payload, Some("challenge-42"))
         .execute(&mut conn)
+        .await
         .unwrap();
 
     let repeat = new_job(&payload, Some("challenge-42"))
         .execute(&mut conn)
+        .await
         .unwrap();
 
     assert!(first.is_some());
     assert_eq!(repeat, None);
 }
 
-#[test]
-fn test_insert_never_skips_jobs_without_operation_id() {
+#[tokio::test]
+async fn test_insert_never_skips_jobs_without_operation_id() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
+
+    let mut conn = db.connect_async().await;
     let payload = json!({});
 
-    let first = new_job(&payload, None).execute(&mut conn).unwrap();
-    let second = new_job(&payload, None).execute(&mut conn).unwrap();
+    let first = new_job(&payload, None).execute(&mut conn).await.unwrap();
+    let second = new_job(&payload, None).execute(&mut conn).await.unwrap();
 
     assert!(first.is_some());
     assert!(second.is_some());
 }
 
-#[test]
-fn test_claim_next_marks_due_job_running() {
+#[tokio::test]
+async fn test_claim_next_marks_due_job_running() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
-    let id = insert(&mut conn, "ping", 0, None);
+
+    let mut conn = db.connect_async().await;
+    let id = insert(&mut conn, "ping", 0, None).await;
 
     let job = BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT)
+        .await
         .unwrap()
         .expect("due job should be claimed");
 
@@ -86,65 +95,86 @@ fn test_claim_next_marks_due_job_running() {
     assert!(deadline > Timestamp::now());
 }
 
-#[test]
-fn test_claim_next_skips_delayed_job() {
+#[tokio::test]
+async fn test_claim_next_skips_delayed_job() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
-    insert(&mut conn, "ping", 0, Some(from_now(TimeDelta::hours(1))));
 
-    let job = BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap();
+    let mut conn = db.connect_async().await;
+    insert(&mut conn, "ping", 0, Some(from_now(TimeDelta::hours(1)))).await;
+
+    let job = BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT)
+        .await
+        .unwrap();
+
     assert_eq!(job, None);
 }
 
-#[test]
-fn test_claim_next_skips_unselected_job_types() {
+#[tokio::test]
+async fn test_claim_next_skips_unselected_job_types() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
-    insert(&mut conn, "pong", 0, None);
+    let mut conn = db.connect_async().await;
+    insert(&mut conn, "pong", 0, None).await;
 
-    let job = BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap();
+    let job = BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT)
+        .await
+        .unwrap();
+
     assert_eq!(job, None);
 }
 
-#[test]
-fn test_claim_next_orders_by_priority_then_run_at() {
+#[tokio::test]
+async fn test_claim_next_orders_by_priority_then_run_at() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
 
-    let older = insert(&mut conn, "ping", 0, Some(from_now(-TimeDelta::minutes(2))));
-    let newer = insert(&mut conn, "ping", 0, Some(from_now(-TimeDelta::minutes(1))));
-    let urgent = insert(&mut conn, "ping", 5, Some(from_now(-TimeDelta::seconds(1))));
+    let mut conn = db.connect_async().await;
+    let older = insert(&mut conn, "ping", 0, Some(from_now(-TimeDelta::minutes(2)))).await;
+    let newer = insert(&mut conn, "ping", 0, Some(from_now(-TimeDelta::minutes(1)))).await;
+    let urgent = insert(&mut conn, "ping", 5, Some(from_now(-TimeDelta::seconds(1)))).await;
 
-    let claimed =
-        std::iter::from_fn(|| BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap())
-            .map(|job| job.id)
-            .collect::<Vec<_>>();
+    let mut claimed = Vec::new();
+    while let Some(job) = BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT)
+        .await
+        .unwrap()
+    {
+        claimed.push(job.id);
+    }
 
     assert_eq!(claimed, [urgent, older, newer]);
 }
 
-#[test]
-fn test_claim_next_skips_running_job_before_its_deadline() {
+#[tokio::test]
+async fn test_claim_next_skips_running_job_before_its_deadline() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
-    insert(&mut conn, "ping", 0, None);
 
-    BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap();
-    let job = BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap();
+    let mut conn = db.connect_async().await;
+    insert(&mut conn, "ping", 0, None).await;
+
+    BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT)
+        .await
+        .unwrap();
+
+    let job = BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT)
+        .await
+        .unwrap();
 
     assert_eq!(job, None);
 }
 
-#[test]
-fn test_claim_next_reclaims_hung_job() {
+#[tokio::test]
+async fn test_claim_next_reclaims_hung_job() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
-    let id = insert(&mut conn, "ping", 0, None);
 
-    BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap();
-    set_deadline(&mut conn, id, from_now(-TimeDelta::seconds(1)));
+    let mut conn = db.connect_async().await;
+    let id = insert(&mut conn, "ping", 0, None).await;
+
+    BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT)
+        .await
+        .unwrap();
+
+    set_deadline(&mut conn, id, from_now(-TimeDelta::seconds(1))).await;
 
     let job = BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT)
+        .await
         .unwrap()
         .expect("hung job should be claimed again");
 
@@ -154,146 +184,230 @@ fn test_claim_next_reclaims_hung_job() {
     assert!(job.expected_finish_time.unwrap() > Timestamp::now());
 }
 
-#[test]
-fn test_claim_next_skips_job_locked_by_another_claim() {
+#[tokio::test]
+async fn test_claim_next_skips_job_locked_by_another_claim() {
     let db = TestDatabase::new();
-    let mut first = db.connect();
-    let mut second = db.connect();
-    insert(&mut first, "ping", 0, None);
+
+    let mut first = db.connect_async().await;
+    let mut second = db.connect_async().await;
+    insert(&mut first, "ping", 0, None).await;
 
     first
-        .transaction::<_, diesel::result::Error, _>(|first| {
-            let claimed = BackgroundJob::claim_next(first, KEYS, TIMEOUT)?;
+        .transaction::<_, diesel::result::Error, _>(async |first| {
+            let claimed = BackgroundJob::claim_next(first, KEYS, TIMEOUT).await?;
             assert!(claimed.is_some());
 
-            let concurrent = BackgroundJob::claim_next(&mut second, KEYS, TIMEOUT)?;
+            let concurrent = BackgroundJob::claim_next(&mut second, KEYS, TIMEOUT).await?;
             assert_eq!(concurrent, None);
             Ok(())
         })
+        .await
         .unwrap();
 }
 
-#[test]
-fn test_complete_marks_running_job_completed() {
+#[tokio::test]
+async fn test_complete_marks_running_job_completed() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
-    insert(&mut conn, "ping", 0, None);
-    let job = claim(&mut conn);
+    let mut conn = db.connect_async().await;
+    insert(&mut conn, "ping", 0, None).await;
+    let job = claim(&mut conn).await;
 
-    assert!(BackgroundJob::complete(&mut conn, job.id, job.attempts).unwrap());
-    assert!(!BackgroundJob::complete(&mut conn, job.id, job.attempts).unwrap());
+    let marked_as_complete = BackgroundJob::complete(&mut conn, job.id, job.attempts)
+        .await
+        .unwrap();
 
-    let job = BackgroundJob::find(&mut conn, job.id).unwrap().unwrap();
+    assert!(marked_as_complete);
+
+    let marked_as_complete = BackgroundJob::complete(&mut conn, job.id, job.attempts)
+        .await
+        .unwrap();
+
+    assert!(!marked_as_complete);
+
+    let job = BackgroundJob::find(&mut conn, job.id)
+        .await
+        .unwrap()
+        .unwrap();
+
     assert_eq!(job.status, BackgroundJobStatus::Completed);
     assert_eq!(job.expected_finish_time, None);
     assert_eq!(job.last_error, None);
 }
 
-#[test]
-fn test_complete_rejects_unclaimed_job() {
+#[tokio::test]
+async fn test_complete_rejects_unclaimed_job() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
-    let id = insert(&mut conn, "ping", 0, None);
 
-    assert!(!BackgroundJob::complete(&mut conn, id, 0).unwrap());
-    assert!(!BackgroundJob::complete(&mut conn, Uuid::new_v4(), 0).unwrap());
+    let mut conn = db.connect_async().await;
+    let id = insert(&mut conn, "ping", 0, None).await;
+
+    let marked_as_complete = BackgroundJob::complete(&mut conn, id, 0).await.unwrap();
+    assert!(!marked_as_complete);
+
+    let marked_as_complete = BackgroundJob::complete(&mut conn, Uuid::new_v4(), 0)
+        .await
+        .unwrap();
+
+    assert!(!marked_as_complete);
 }
 
-#[test]
-fn test_complete_rejects_job_past_its_deadline() {
+#[tokio::test]
+async fn test_complete_rejects_job_past_its_deadline() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
-    insert(&mut conn, "ping", 0, None);
-    let job = claim(&mut conn);
-    set_deadline(&mut conn, job.id, from_now(-TimeDelta::seconds(1)));
 
-    assert!(!BackgroundJob::complete(&mut conn, job.id, job.attempts).unwrap());
+    let mut conn = db.connect_async().await;
+    insert(&mut conn, "ping", 0, None).await;
 
-    let job = BackgroundJob::find(&mut conn, job.id).unwrap().unwrap();
+    let job = claim(&mut conn).await;
+    set_deadline(&mut conn, job.id, from_now(-TimeDelta::seconds(1))).await;
+
+    let marked_as_complete = BackgroundJob::complete(&mut conn, job.id, job.attempts)
+        .await
+        .unwrap();
+
+    assert!(!marked_as_complete);
+
+    let job = BackgroundJob::find(&mut conn, job.id)
+        .await
+        .unwrap()
+        .expect("should find an existing job");
+
     assert_eq!(job.status, BackgroundJobStatus::Running);
 }
 
-#[test]
-fn test_complete_rejects_stale_attempt_of_reclaimed_job() {
+#[tokio::test]
+async fn test_complete_rejects_stale_attempt_of_reclaimed_job() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
-    insert(&mut conn, "ping", 0, None);
 
-    let stale = claim(&mut conn);
-    set_deadline(&mut conn, stale.id, from_now(-TimeDelta::seconds(1)));
-    let current = claim(&mut conn);
+    let mut conn = db.connect_async().await;
+    insert(&mut conn, "ping", 0, None).await;
 
-    assert!(!BackgroundJob::complete(&mut conn, stale.id, stale.attempts).unwrap());
-    assert!(!BackgroundJob::fail(&mut conn, stale.id, stale.attempts, "late").unwrap());
-    assert!(BackgroundJob::complete(&mut conn, current.id, current.attempts).unwrap());
+    let stale = claim(&mut conn).await;
+    set_deadline(&mut conn, stale.id, from_now(-TimeDelta::seconds(1))).await;
+
+    let current = claim(&mut conn).await;
+    let marked_as_completed = BackgroundJob::complete(&mut conn, stale.id, stale.attempts)
+        .await
+        .unwrap();
+
+    assert!(!marked_as_completed);
+
+    let marked_as_failed = BackgroundJob::fail(&mut conn, stale.id, stale.attempts, "late")
+        .await
+        .unwrap();
+
+    assert!(!marked_as_failed);
+
+    let marked_as_completed = BackgroundJob::complete(&mut conn, current.id, current.attempts)
+        .await
+        .unwrap();
+
+    assert!(marked_as_completed);
 }
 
-#[test]
-fn test_fail_keeps_job_from_being_claimed() {
+#[tokio::test]
+async fn test_fail_keeps_job_from_being_claimed() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
-    insert(&mut conn, "ping", 0, None);
-    let job = claim(&mut conn);
 
-    assert!(BackgroundJob::fail(&mut conn, job.id, job.attempts, "boom").unwrap());
+    let mut conn = db.connect_async().await;
+    insert(&mut conn, "ping", 0, None).await;
 
-    let job = BackgroundJob::find(&mut conn, job.id).unwrap().unwrap();
+    let job = claim(&mut conn).await;
+    let marked_as_failed = BackgroundJob::fail(&mut conn, job.id, job.attempts, "boom")
+        .await
+        .unwrap();
+
+    assert!(marked_as_failed);
+
+    let job = BackgroundJob::find(&mut conn, job.id)
+        .await
+        .unwrap()
+        .expect("should find an exact existing job");
+
     assert_eq!(job.status, BackgroundJobStatus::Failed);
     assert_eq!(job.expected_finish_time, None);
     assert_eq!(job.last_error.as_deref(), Some("boom"));
 
-    set_deadline(&mut conn, job.id, from_now(-TimeDelta::seconds(1)));
-    assert_eq!(
-        BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap(),
-        None
-    );
+    set_deadline(&mut conn, job.id, from_now(-TimeDelta::seconds(1))).await;
+
+    let next_job = BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT)
+        .await
+        .unwrap();
+
+    assert_eq!(next_job, None);
 }
 
-#[test]
-fn test_fail_rejects_job_that_is_not_running() {
+#[tokio::test]
+async fn test_fail_rejects_job_that_is_not_running() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
-    insert(&mut conn, "ping", 0, None);
-    let job = claim(&mut conn);
-    BackgroundJob::complete(&mut conn, job.id, job.attempts).unwrap();
+    let mut conn = db.connect_async().await;
+    insert(&mut conn, "ping", 0, None).await;
+    let job = claim(&mut conn).await;
+    BackgroundJob::complete(&mut conn, job.id, job.attempts)
+        .await
+        .unwrap();
 
-    let unclaimed = insert(&mut conn, "ping", 0, None);
+    let unclaimed = insert(&mut conn, "ping", 0, None).await;
 
-    assert!(!BackgroundJob::fail(&mut conn, job.id, job.attempts, "boom").unwrap());
-    assert!(!BackgroundJob::fail(&mut conn, unclaimed, 0, "boom").unwrap());
-    assert!(!BackgroundJob::fail(&mut conn, Uuid::new_v4(), 0, "boom").unwrap());
+    let did_mark = BackgroundJob::fail(&mut conn, job.id, job.attempts, "boom")
+        .await
+        .unwrap();
 
-    let job = BackgroundJob::find(&mut conn, job.id).unwrap().unwrap();
+    assert!(!did_mark);
+
+    let did_mark = BackgroundJob::fail(&mut conn, unclaimed, 0, "boom")
+        .await
+        .unwrap();
+
+    assert!(!did_mark);
+
+    let did_mark = BackgroundJob::fail(&mut conn, Uuid::new_v4(), 0, "boom")
+        .await
+        .unwrap();
+
+    assert!(!did_mark);
+
+    let job = BackgroundJob::find(&mut conn, job.id)
+        .await
+        .unwrap()
+        .unwrap();
+
     assert_eq!(job.status, BackgroundJobStatus::Completed);
 }
 
-#[test]
-fn test_aggregates_counts_jobs_by_state() {
+#[tokio::test]
+async fn test_aggregates_counts_jobs_by_state() {
     let db = TestDatabase::new();
-    let mut conn = db.connect();
+    let mut conn = db.connect_async().await;
 
-    insert(&mut conn, "ping", 0, None);
-    insert(&mut conn, "ping", 0, Some(from_now(TimeDelta::hours(1))));
+    insert(&mut conn, "ping", 0, None).await;
+    insert(&mut conn, "ping", 0, Some(from_now(TimeDelta::hours(1)))).await;
 
-    insert(&mut conn, "ping", 10, None);
-    claim(&mut conn);
+    insert(&mut conn, "ping", 10, None).await;
+    claim(&mut conn).await;
 
-    insert(&mut conn, "ping", 10, None);
-    let hung = claim(&mut conn);
+    insert(&mut conn, "ping", 10, None).await;
+    let hung = claim(&mut conn).await;
 
-    insert(&mut conn, "ping", 10, None);
-    let failed = claim(&mut conn);
-    BackgroundJob::fail(&mut conn, failed.id, failed.attempts, "boom").unwrap();
+    insert(&mut conn, "ping", 10, None).await;
 
-    insert(&mut conn, "ping", 10, None);
-    let completed = claim(&mut conn);
-    BackgroundJob::complete(&mut conn, completed.id, completed.attempts).unwrap();
+    let failed = claim(&mut conn).await;
+    BackgroundJob::fail(&mut conn, failed.id, failed.attempts, "boom")
+        .await
+        .unwrap();
+
+    insert(&mut conn, "ping", 10, None).await;
+
+    let completed = claim(&mut conn).await;
+    BackgroundJob::complete(&mut conn, completed.id, completed.attempts)
+        .await
+        .unwrap();
 
     // Expired last, because any claim after this would recover the hung job.
-    set_deadline(&mut conn, hung.id, from_now(-TimeDelta::seconds(1)));
-    insert(&mut conn, "pong", 0, None);
+    set_deadline(&mut conn, hung.id, from_now(-TimeDelta::seconds(1))).await;
+    insert(&mut conn, "pong", 0, None).await;
 
-    let counts = BackgroundJob::aggregates(&mut conn, KEYS).unwrap();
+    let counts = BackgroundJob::aggregates(&mut conn, KEYS).await.unwrap();
     assert_eq!(counts.pending, 1);
     assert_eq!(counts.scheduled, 1);
     assert_eq!(counts.running, 2, "a hung job also counts as running");
@@ -312,8 +426,8 @@ fn new_job<'a>(payload: &'a Value, operation_id: Option<&'a str>) -> NewBackgrou
         .build()
 }
 
-fn insert(
-    conn: &mut PgConnection,
+async fn insert(
+    conn: &mut AsyncPgConnection,
     job_type: &str,
     priority: i16,
     run_at: Option<Timestamp>,
@@ -327,21 +441,26 @@ fn insert(
         .priority(priority)
         .build()
         .execute(conn)
+        .await
         .unwrap()
         .expect("job should be inserted")
 }
 
-fn claim(conn: &mut PgConnection) -> BackgroundJob {
+async fn claim(conn: &mut AsyncPgConnection) -> BackgroundJob {
     BackgroundJob::claim_next(conn, KEYS, TIMEOUT)
+        .await
         .unwrap()
         .expect("a job should be claimable")
 }
 
 /// Moves a job's deadline, such as into the past to make a running job hung.
-fn set_deadline(conn: &mut PgConnection, id: Uuid, deadline: Timestamp) {
+async fn set_deadline(conn: &mut AsyncPgConnection, id: Uuid, deadline: Timestamp) {
+    use diesel_async::RunQueryDsl;
+
     diesel::update(background_jobs::table.filter(background_jobs::id.eq(id)))
         .set(background_jobs::expected_finish_time.eq(Some(deadline)))
         .execute(conn)
+        .await
         .unwrap();
 }
 

@@ -14,6 +14,7 @@ erased-report = { path = "../erased-report" }
 
 crc-fast = "1.10.0"
 diesel = { workspace = true }
+diesel-async = { workspace = true }
 diesel_migrations = { workspace = true }
 error-stack = { workspace = true }
 rand = { workspace = true }

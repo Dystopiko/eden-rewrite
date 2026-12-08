@@ -50,6 +50,7 @@ use diesel::connection::SimpleConnection;
 use diesel::deserialize::QueryableByName;
 use diesel::sql_types;
 use diesel::{Connection, PgConnection, QueryResult, RunQueryDsl, sql_query};
+use diesel_async::{AsyncConnection, AsyncPgConnection};
 use diesel_migrations::{FileBasedMigrations, MigrationHarness};
 use eden_env_vars::{required_var_parsed, var_parsed};
 use erased_report::{EraseReportExt, ErasedReport};
@@ -143,6 +144,20 @@ impl TestDatabase {
     #[instrument(skip(self))]
     pub fn connect(&self) -> PgConnection {
         PgConnection::establish(self.url()).expect("failed to connect to the database")
+    }
+
+    /// Establishes an [asynchronous PostgreSQL connection], connected to this test schema.
+    ///
+    /// # Panics
+    ///
+    /// Panics if connecting to the database fails.
+    ///
+    /// [asynchronous PostgreSQL connection]: AsyncPgConnection
+    #[instrument(skip(self))]
+    pub async fn connect_async(&self) -> AsyncPgConnection {
+        AsyncPgConnection::establish(self.url())
+            .await
+            .expect("failed to connect to the database")
     }
 }
 
