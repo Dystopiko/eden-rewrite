@@ -46,7 +46,7 @@ fn main() -> Result<(), ErasedReport> {
     }
 }
 
-/// Returns whether execution is running inside a CI environment.
+/// Returns `true` when running inside CI (`CI` or `TF_BUILD`).
 fn is_ci() -> bool {
     match std::env::var("CI").ok().as_deref() {
         Some("false") | Some("0") | Some("") => false,
@@ -55,13 +55,13 @@ fn is_ci() -> bool {
     }
 }
 
-/// Returns the path or executable name for the `cargo` binary.
+/// Returns the `CARGO` executable path, or `"cargo"` if `CARGO` is unset.
 #[must_use]
 fn cargo() -> std::ffi::OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
 }
 
-/// Returns the path to the root directory of the Eden repository.
+/// Returns the workspace root directory.
 #[must_use]
 fn workspace_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_WORKSPACE_DIR"))

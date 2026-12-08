@@ -3,10 +3,10 @@
 > An integrated system built specifically for Dystopia (or any Minecraft server community),
   originally to bridge the gap between its Discord guild and Minecraft server.
 
-This branch contains the revised architecture of **Eden System** as its original legacy codebase
-was hurriedly implemented for Season 4, and suffered from structural and user experience
-limitations. Therefore, this branch surfaced its issues of using Eden from experiences from
-players in Dystopia, and its new architecture in **Eden v3** will hopefully last for a long time.
+This branch contains the revised architecture of **Eden System**, because its original legacy codebase
+was hurriedly implemented for Season 4 and suffered from structural and user experience
+limitations. Therefore, this branch addresses the issues Dystopia players experienced while using
+Eden, and its new architecture in **Eden v3** will hopefully last for a long time.
 
 ## License
 
@@ -22,14 +22,14 @@ and [`erased-report/LICENSE.txt`](crates/erased-report/LICENSE.txt)).
    players because they have to read the entire step-by-step process.
 
 2. Eden, since its first version, has no administrative Web UI to handle special account linking
-   and manage settings. The leader maintainer of Eden has to do all of the special interventions
-   which it will waste time not for the lead maintainer, but for the staff and players.
+   and manage settings. The lead maintainer of Eden has to do all of the special interventions,
+   which wastes time not only for the lead maintainer, but also for the staff and players.
 
-3. Implementation of Eden v2 was hurriedly developed prior to Season 4 launch, therefore technical
-   debt and complexity had been accumulated throughout the codebase.
+3. Eden v2 was hurriedly developed prior to the Season 4 launch, so technical debt and complexity
+   accumulated throughout the codebase.
 
-4. Eden v2 was originally developed to allow Discord guilds outside Dystopia, to add Eden for its
-   auto-response features which it adds more complexity of implementing new features.
+4. Eden v2 was originally developed to allow Discord guilds outside Dystopia to add Eden for its
+   auto-response features, which adds complexity to implementing new features.
 
 5. Every HTTP route uses the same shared bearer token, including EdenMC operations and
    administrative settings or member changes. Eden cannot identify the caller, enforce staff roles,
@@ -63,17 +63,17 @@ and [`erased-report/LICENSE.txt`](crates/erased-report/LICENSE.txt)).
 
 ## New Architecture
 
-In this new architecture, Eden will have both frontend web application (specifically the admin
-dashboard), and Rust backend, but the philosophy of bridging gaps between the community's Discord
-guild and its Minecraft server still remains.
+In this new architecture, Eden will have both a frontend web application (specifically the admin
+dashboard) and a Rust backend, while keeping the goal of bridging gaps between the community's
+Discord guild and its Minecraft server.
 
-Unlike previous versions of Eden, the goal of v3 is to ONLY TARGET for one Discord guild, and
-not tie any namings back to Dystopia. The community can customize their name to their linking.
+Unlike previous versions of Eden, v3 targets ONLY one Discord guild and does not tie any naming
+back to Dystopia. The community can customize their name to their liking.
 
 ### Utilizing NATS
 
-This replaces the custom database-backed job schedulers with NATS. This new version of Eden
-will allow for durable event persistence and fault tolerance.
+Eden v3 replaces the custom database-backed job schedulers with NATS. This allows for durable event
+persistence and fault tolerance.
 
 ### API Authorization
 
@@ -106,9 +106,9 @@ API errors should remain the same.
 
 ### General Community Alerts (`POST /alerts`)
 
-Instead of EdenMC sends only one type of alert for every type to the Eden API, we'll allow multiple
-types of alert including the original "admin executed command" alert. The only difference with
-this new response body for original AEC alert is to add type field.
+Instead of EdenMC sending only one type of alert for every event to the Eden API, Eden v3 allows
+multiple alert types, including the original "admin executed command" alert. The only difference in
+this new request body for the original AEC alert is the added `type` field.
 
 ```json
 {
@@ -128,21 +128,24 @@ this new response body for original AEC alert is to add type field.
 
 ### Graceful Shutdown (`ShutdownSignal`)
 
-In Eden v3, all concurrent services (Axum API server, Twilight Discord gateway worker, background
-job processing pools) coordinate graceful shutdown using
-[`ShutdownSignal`](crates/eden-signals/src/shutdown.rs) from `crates/eden-signals`.
+In Eden v3, concurrent services (the Axum API server, Twilight Discord gateway worker, and
+background job pools) coordinate graceful shutdown through
+[`ShutdownSignal`](crates/eden-signals/src/shutdown.rs) in `crates/eden-signals`.
 
-#### Architecture & Usage
+`ShutdownSignal` wraps a `tokio::sync::watch` channel (`Sender<bool>`) so multiple services can
+receive the same broadcast notification when `initiate()` is called (for example, on `SIGINT` or
+`SIGTERM`):
 
-- **Watch Channel Broadcast**: `ShutdownSignal` encapsulates a `tokio::sync::watch` channel (`Sender<bool>`), enabling multi-service broadcast notifications when OS termination signals (`SIGINT` / `SIGTERM`) are received.
-- **`subscribe().await`**: Asynchronously suspends the calling task until shutdown is triggered via `initiate()`.
-- **`run_or_cancelled(future).await`**: Races any asynchronous future against the shutdown signal using `tokio::select!`. Returns `Some(output)` if the future finishes first, or `None` if shutdown was initiated.
-- **`result(future).await`**: Specialized helper for futures returning `Result<T, E>`, resolving to `Ok(None)` if interrupted by system shutdown.
+- `wait().await` suspends the calling task until `initiate()` triggers shutdown.
+- `run_or_cancel(future).await` races a future against shutdown with `tokio::select!`. It returns
+  `Some(output)` if the future finishes first, or `None` if shutdown fires first.
+- `try_run_or_cancel(future).await` is a helper for futures returning `Result<T, E>`. It returns
+  `Ok(None)` if shutdown interrupts the future.
 
 ---
 
-There are some events that can be distributed to everyone like this one but it requires the member
-from the associated token to be a community administrator/staff:
+Some events can be distributed to everyone, like this one, but they require the member
+associated with the token to be a community administrator or staff member:
 ```json
 {
     "type": "server_okay",
@@ -152,9 +155,8 @@ from the associated token to be a community administrator/staff:
 
 ### Session Request Process (`POST /minecraft/login`)
 
-When a player attempts to join the Minecraft server, `EdenMC` sends a session request to the Eden
-backend to evaluate whether access should be granted or denied based on the following evaluation
-steps:
+When a player tries to join the Minecraft server, `EdenMC` sends a session request to the Eden
+backend to decide whether to allow or reject the connection:
 
 1. If an administrator or staff disables **Enable Access** in settings, all regular players are
    automatically rejected upon join. Only authorized administrators and staff members
@@ -180,28 +182,27 @@ steps:
 
 Eden assumes that:
 
-- Communication between EdenMC and the Eden back is securely authenticated
-- Loopback and private subnets must be rejected automatically (to prevent proxy IP trust leaks)
+- Communication between EdenMC and the Eden backend is securely authenticated.
+- Loopback and private subnets must be rejected automatically (to prevent proxy IP trust leaks).
 - Untrusted IP verification DMs are rate-limited.
 - Ban checks evaluate player UUIDs, linked Discord IDs, and historical IP/CIDR subnets to prevent
   banned users from evading bans via unlinked guest accounts.
 - Session requests use an `Idempotency-Key` header and atomic PostgreSQL transactions to prevent
   race conditions during rapid reconnect attempts.
-- Whitelisted proxy server has the responsibility to check the user's IP address via the Eden API.
+- A whitelisted proxy server is responsible for checking the user's IP address via the Eden API.
 
 ### Revised Minecraft Account Linking Flow (`POST /minecraft/link`)
 
-*This section assumes that an unidentified player has a Discord account, and joined the community's Discord guild.*
+*This section assumes that an unidentified player has a Discord account and has joined the community's Discord guild.*
 
-1. For Java Edition players, the unidentified player requires to click a link where it performs
-   Discord OAuth2 process. Once the OAuth2 process is completed, the player is automatically linked
-   to their Discord account. No additional input required.
+1. Java Edition players will click a link that starts the Discord OAuth2 process. Once the OAuth2
+   process completes, the player is automatically linked to their Discord account, with no
+   additional input required.
 
-2. Clickable links are not supported in Bedrock. To solve this issue, unidentified Bedrock players
-   have to memorize random colors in all lowercase (scope: colors of the rainbow) separated by
-   spaces. (e.g. `red orange blue green`)
+2. Clickable links are not supported in Bedrock. To solve this, unidentified Bedrock players have
+   to memorize 4 to 6 random lowercase rainbow colors separated by spaces (like: `red orange blue green`).
 
-3. Frictionless alternative for Bedrock players, Bedrock players can choose `Web Link` where Eden
+3. As a frictionless alternative, Bedrock players can choose `Web Link`, where Eden
    generates a short, easy-to-type URL (e.g. `eden.memothelemo.xyz/link/A8k9`). Opening this link
    in any browser should redirect to Discord OAuth2, linking their account automatically upon
    authorization.
@@ -212,11 +213,11 @@ Eden assumes that:
    23456789ABCDEFGHJKMNPQRSTVWXYZabcdefghjklmnpqrstvwxyz
    ```
 
-4. To keep it consistent for all versions of Eden, multiple accounts (Java/Bedrock) in one Discord
-   account is still allowed, unless disabled by a server administrator (either multiple account
-   linking or global account linking option).
+4. To keep behavior consistent across all versions of Eden, linking multiple Minecraft accounts
+   (Java or Bedrock) to one Discord account is still allowed, unless disabled by a server
+   administrator (via either the multiple-account linking or global account linking option).
 
-5. Every challenge will be timed out if there's no activity within 10 minutes.
+5. Every challenge will time out if there's no activity within 10 minutes.
 
-6. If the associated token found in `Authorization` header is not from the EdenMC server, the
-   member requires to login to community's Minecraft server.
+6. If the associated token found in the `Authorization` header is not from the EdenMC server, the
+   member must log in to the community's Minecraft server.

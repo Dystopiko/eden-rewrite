@@ -41,8 +41,9 @@ pub fn main(ctx: &RunContext, flags: &flags::Test) -> Result<(), ErasedReport> {
         .env("EDEN_TEST_DB_URL", database_url.as_str())
         .env("INSTA_CARGO_INSTA", "1")
         .env("INSTA_CARGO_INSTA_VERSION", INSTA_VERSION)
-        // Mirror `cargo insta test` behavior: force-pass outside CI so new
-        // snapshots are written rather than failing the run.
+        // Mirror `cargo insta test` behavior: force-pass insta assertions during the
+        // test run, writing new snapshots outside CI so `process_insta_warnings`
+        // can report them together at the end.
         .env("INSTA_FORCE_PASS", "1")
         .env("INSTA_UPDATE", if crate::is_ci() { "no" } else { "new" })
         .env("INSTA_WARNINGS_FILE", &warnings_file);
@@ -68,8 +69,8 @@ pub fn main(ctx: &RunContext, flags: &flags::Test) -> Result<(), ErasedReport> {
     Ok(())
 }
 
-/// Returns `true` if the test command should use `cargo-nextest` by checking
-/// its installation, `--nextest` flag and `EDEN_XTASK_USE_NEXTEST`.
+/// Returns `true` if `--nextest` or `EDEN_XTASK_USE_NEXTEST=1` is set and
+/// `cargo-nextest` is installed.
 fn should_use_nextest(flags: &flags::Test) -> bool {
     let wants_nextest = eden_env_vars::required_var("EDEN_XTASK_USE_NEXTEST")
         .is_ok_and(|v| v == "1")
@@ -87,7 +88,7 @@ fn should_use_nextest(flags: &flags::Test) -> bool {
     }
 }
 
-/// Returns `true` if `cargo-nextest` is installed and functional on the host system.
+/// Returns `true` if `cargo nextest --version` succeeds.
 fn has_nextest() -> bool {
     let mut cmd = std::process::Command::new(crate::cargo());
     cmd.arg("nextest").arg("--version");

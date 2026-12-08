@@ -15,12 +15,10 @@ use std::{
 use thiserror::Error;
 use twilight_model::id::Id;
 
-/// Database compatible type for any Discord resource IDs in [`twilight_model`].
+/// Database-compatible Discord resource ID backed by [`twilight_model`].
 ///
-/// This type automatically dereferences to its true type so it can
-/// be treated like those implemented from [twilight].
-///
-/// [twilight]: twilight_model
+/// Dereferences to `Id<()>` and converts to and from typed
+/// [`twilight_model::id::Id<T>`] values.
 #[derive(AsExpression, Clone, Copy, Eq, FromSqlRow, Ord, PartialEq, PartialOrd)]
 #[diesel(sql_type = sql_types::BigInt)]
 pub struct Snowflake(Id<()>);
@@ -39,9 +37,9 @@ impl Snowflake {
         Self(Id::new(n))
     }
 
-    /// Create an ID if the provided value is not zero.
+    /// Creates an ID if `n` is non-zero.
     ///
-    /// Read [`Id::new_checked`] for further documentation.
+    /// See [`Id::new_checked`] for details.
     pub const fn new_checked(n: u64) -> Option<Self> {
         if let Some(id) = Id::new_checked(n) {
             Some(Self(id))
@@ -50,7 +48,7 @@ impl Snowflake {
         }
     }
 
-    /// Return the original [`Id<T>`] value.
+    /// Returns the underlying typed [`Id<T>`].
     #[must_use]
     pub const fn into_inner<T>(self) -> Id<T> {
         self.0.cast()

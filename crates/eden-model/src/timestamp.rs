@@ -13,9 +13,7 @@ use thiserror::Error;
 
 /// A UTC timestamp wrapper around [`DateTime<Utc>`] for database compatibility.
 ///
-/// # Formatting
-/// Timestamps are serialized and formatted according to [RFC 3339] specifications
-/// (for example, `YYYY-MM-DDTHH:MM:SS.SSSZ`).
+/// Formatted as [RFC 3339] (for example, `2026-08-02T20:56:31.123Z`).
 ///
 /// [RFC 3339]: https://www.rfc-editor.org/rfc/rfc3339
 #[derive(AsExpression, Clone, Copy, Debug, Eq, FromSqlRow, Hash, Ord, PartialEq, PartialOrd)]
@@ -23,17 +21,16 @@ use thiserror::Error;
 pub struct Timestamp(DateTime<Utc>);
 
 impl Timestamp {
-    /// Creates a [`Timestamp`] representing the current system date and time in UTC.
+    /// Returns the current UTC time.
     #[must_use]
     pub fn now() -> Self {
         Self(Utc::now())
     }
 
-    /// Parses a [`Timestamp`] from an [RFC 3339] date and time string.
+    /// Parses a [`Timestamp`] from an [RFC 3339] string.
     ///
     /// # Errors
-    /// Returns [`ParseError::Format`] if the input string fails to
-    /// satisfy the [RFC 3339] specification.
+    /// Returns [`ParseError::Format`] if `input` is not a valid [RFC 3339] timestamp.
     ///
     /// [RFC 3339]: https://www.rfc-editor.org/rfc/rfc3339
     pub fn parse(input: &str) -> Result<Self, Report<ParseError>> {

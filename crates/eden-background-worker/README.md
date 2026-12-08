@@ -1,10 +1,9 @@
 # `eden-background-worker`
 
-This crate runs at-least-once background jobs through NATS JetStream. A job belongs to a logical
-queue, and workers can consume every queue or only an explicit selection. Queue selection keeps
-unrelated jobs from running in focused tests.
-
-Jobs are published to `eden.jobs.<queue>.<type>`. The default queue is `default`.
+`eden-background-worker` runs background jobs over NATS JetStream with at-least-once delivery.
+Each job has a `TYPE` and belongs to a `QUEUE` (defaulting to `default`), and is published to
+the NATS subject `eden.jobs.<queue>.<type>`. Queue names let you split workloads or run focused
+tests without unrelated jobs getting picked up.
 
 ```rust
 use eden_background_worker::BackgroundJob;
@@ -33,64 +32,47 @@ impl BackgroundJob for SendEmail {
 # }
 ```
 
-## Low-level setup
+## Enqueueing jobs
 
-`Runner` handles this setup for normal use. To construct a worker manually, create one work-queue
-stream and register every job that worker may receive:
+`JobQueue` is a lightweight publishing handle around a JetStream context. Every queue shares the
+same stream and routes messages by subject (`eden.jobs.<queue>.<type>`). Both the queue and type
+names must be single, non-empty NATS subject tokens: dots, `*`, `>`, and whitespace are rejected
+because they change or broaden subject routing.
+
+`JobQueue::enqueue` always publishes a new message. `JobQueue::enqueue_once` attaches a
+caller-provided operation ID (namespaced by queue and job type) so JetStream deduplicates
+repeated publishes within the stream's configured duplicate window. Keep in mind that a
+successful publish acknowledgement only means JetStream stored the job, not that a worker has
+finished running it.
 
 ```rust,no_run
-use async_nats::jetstream;
-use eden_background_worker::{JobRegistry, stream_config};
-# use eden_background_worker::BackgroundJob;
+# use async_nats::jetstream;
+# use eden_background_worker::{BackgroundJob, JobQueue};
 # use erased_report::ErasedReport;
 # use serde::{Deserialize, Serialize};
 # #[derive(Deserialize, Serialize)] struct SendEmail;
-# #[derive(Clone)]
-# struct AppContext;
 # impl BackgroundJob for SendEmail {
 #     const TYPE: &str = "send_email";
 #     const QUEUE: &str = "email";
-#     type Context = AppContext;
-#     async fn run(&self, _: AppContext) -> Result<(), ErasedReport> { Ok(()) }
+#     type Context = ();
+#     async fn run(&self, _: ()) -> Result<(), ErasedReport> { Ok(()) }
 # }
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let client = async_nats::connect("nats://localhost:4222").await?;
-let jetstream = jetstream::new(client);
-let stream = jetstream.create_stream(stream_config("EDEN_JOBS")).await?;
-let registry = JobRegistry::new().register::<SendEmail>();
-# let _ = (stream, registry);
+# async fn example(jetstream: jetstream::Context) -> Result<(), Box<dyn std::error::Error>> {
+let queue = JobQueue::new(jetstream);
+queue.enqueue(&SendEmail).await?;
+queue.enqueue_once("welcome:user-42", &SendEmail).await?;
 # Ok(()) }
 ```
 
-Consumer configuration is internal to `Runner`. `JobWorker` remains available for low-level use
-when the caller already owns a compatible JetStream pull consumer.
+## Running workers
 
-## Worker behavior
+`Runner` is the standard entry point for a worker service. On startup, it creates or opens the
+stream (default `EDEN_JOBS`), sets up a durable pull consumer (default `eden-workers`), and spawns
+your worker tasks (default `1`).
 
-A `JobWorker` receives jobs sequentially from a pull consumer and resolves each `queue.type` subject
-through its registry. Invalid payloads and unregistered job types are terminated because retrying
-cannot make them valid. Successful jobs are acknowledged; failed jobs are negatively acknowledged
-with their configured retry delay; jobs that exhaust retries are terminated.
-
-Each attempt is isolated from panics and limited by the job's timeout. While a job is running, the
-worker periodically sends progress acknowledgements so JetStream does not redeliver long-running
-work merely because the normal acknowledgement deadline elapsed. Eden still provides at-least-once,
-not exactly-once, execution.
-
-`ShutdownSignal` stops the worker from accepting another job. An attempt already in progress is
-allowed to finish and follow its normal acknowledgement path.
-
-## Runner
-
-`Runner` is the usual entry point for a worker service. It creates or opens the job stream, creates
-one durable consumer, and starts the configured number of workers against that consumer.
-
-Defaults:
-
-- Stream: `EDEN_JOBS`
-- Durable consumer: `eden-workers`
-- Queues: all queues under `eden.jobs.>`
-- Workers: one
+By default, a runner consumes every queue under `eden.jobs.>`. Call `.queues(["email", "notifications"])`
+to restrict it to specific queues. All workers in a runner share the same durable consumer, so
+JetStream distributes jobs across them.
 
 ```rust,no_run
 # use async_nats::jetstream;
@@ -117,60 +99,36 @@ handle.shutdown().await?;
 # Ok(()) }
 ```
 
-All queues are consumed by default. Add `.queues(["email", "notifications"])` to restrict the
-runner. Workers in one runner share its durable consumer, so JetStream distributes jobs among them.
-Keep the returned `RunHandle`: dropping it detaches the worker tasks instead of stopping them.
+Hold on to the `RunHandle` returned by `start`. Dropping it detaches the worker tasks instead of
+stopping them. Call `handle.shutdown().await` to stop intake, wait for active jobs to finish, and
+join all worker tasks.
 
-`start` is for a long-running service. It returns a handle whose `status` method reports pending and
-in-flight jobs and whose `shutdown` method stops intake, waits for active jobs, and joins every
-worker. `run_until_empty` is the finite test-oriented path.
+## Worker behavior and idempotency
 
-## Enqueueing
+Each `JobWorker` pulls one job at a time from its consumer and looks up the `<queue>.<type>`
+subject in its `JobRegistry`:
 
-`JobQueue` is a lightweight publishing handle around a JetStream context. Every logical queue uses
-the same stream and is routed by subject:
+- Successful jobs are acknowledged.
+- Failed jobs are negatively acknowledged with their configured retry delay until they exhaust
+  retries, at which point they are terminated.
+- Invalid payloads and unregistered job types are terminated immediately, since retrying them
+  cannot make them valid.
 
-```text
-eden.jobs.<queue>.<type>
-```
+Every attempt runs with panic isolation and the job's configured timeout. While a job is running,
+the worker sends periodic progress acknowledgements so JetStream does not redeliver slow work just
+because the normal acknowledgement deadline elapsed. When `ShutdownSignal` fires, the worker stops
+pulling new jobs and lets any in-flight attempt finish its normal acknowledgement path.
 
-Queue and type names must each be one non-empty NATS subject token. Dots, `*`, `>`, and whitespace
-are rejected because they would change or broaden routing.
-
-`JobQueue::enqueue` always publishes. `JobQueue::enqueue_once` attaches a caller-provided operation
-ID namespaced by queue and job type; JetStream deduplicates it only for the stream's configured
-duplicate window. A successful publish acknowledgement means JetStream stored the job; it does not
-mean a worker has completed it.
-
-```rust,no_run
-# use async_nats::jetstream;
-# use eden_background_worker::{BackgroundJob, JobQueue};
-# use erased_report::ErasedReport;
-# use serde::{Deserialize, Serialize};
-# #[derive(Deserialize, Serialize)] struct SendEmail;
-# impl BackgroundJob for SendEmail {
-#     const TYPE: &str = "send_email";
-#     const QUEUE: &str = "email";
-#     type Context = ();
-#     async fn run(&self, _: ()) -> Result<(), ErasedReport> { Ok(()) }
-# }
-# async fn example(jetstream: jetstream::Context) -> Result<(), Box<dyn std::error::Error>> {
-let queue = JobQueue::new(jetstream);
-queue.enqueue(&SendEmail).await?;
-queue.enqueue_once("welcome:user-42", &SendEmail).await?;
-# Ok(()) }
-```
+Because delivery is at least once, a worker can finish external work and crash before acknowledging
+the message. Write your jobs to be idempotent, for example by enforcing an operation ID or state
+transition inside the same PostgreSQL transaction as their database changes.
 
 ## Testing one queue
 
-Give test-specific jobs a queue name, enqueue all data required by the scenario, then select that
-queue with `Runner::queues`. Jobs on other queues remain pending and cannot introduce unrelated
-side effects. Use unique stream and durable names per test so parallel tests do not share state.
-JetStream work-queue streams reject overlapping consumer filters, so avoid combining an all-queues
-consumer with queue-specific consumers on the same test stream.
-
-Call `Runner::run_until_empty` to start the pool, process the selected queues, and stop as soon as
-their consumer reports no pending or unacknowledged jobs:
+For tests, give test jobs a dedicated queue name, enqueue all required jobs first, and select that
+queue with `Runner::queues`. Jobs on other queues stay pending and will not interfere. Calling
+`Runner::run_until_empty` starts the pool, processes the selected queues, and shuts down as soon
+as the consumer reports zero pending and zero unacknowledged jobs:
 
 ```rust,no_run
 # use eden_background_worker::Runner;
@@ -179,15 +137,41 @@ runner.run_until_empty().await?;
 # Ok(()) }
 ```
 
-For assertions or monitoring, `RunHandle::status` returns `pending`, `in_flight`, `remaining()`, and
-`is_empty()`. These values are a server-side snapshot for the queues selected by that runner.
-Enqueue all test jobs before calling `run_until_empty`; a concurrent producer can publish
-immediately after the final empty check.
+Enqueue everything before calling `run_until_empty`, because a concurrent publisher can sneak a
+new job in right after the final empty check. If you need to inspect queue state directly,
+`RunHandle::status` returns a server-side snapshot for the runner's selected queues with
+`pending`, `in_flight`, `remaining()`, and `is_empty()`.
 
-Use unique stream and consumer names for isolated NATS test servers. On a shared work-queue stream,
-queue filters for different consumers must not overlap. In particular, do not create an all-queues
-consumer alongside a queue-specific test consumer on the same stream.
+Use unique stream and durable consumer names in parallel tests so they do not share state. Note
+that JetStream work-queue streams reject overlapping consumer filters, so do not attach an
+all-queues consumer and a queue-specific consumer to the same stream.
 
-Delivery is at least once: a process can finish external work and stop before acknowledging the
-message. Job implementations must therefore be idempotent, preferably by enforcing an operation ID
-or state transition in the same PostgreSQL transaction as their database changes.
+## Low-level setup
+
+`Runner` handles stream and consumer setup for normal services. If you already manage your own
+compatible JetStream pull consumer, you can wire up `stream_config`, `JobRegistry`, and
+`JobWorker` directly:
+
+```rust,no_run
+use async_nats::jetstream;
+use eden_background_worker::{JobRegistry, stream_config};
+# use eden_background_worker::BackgroundJob;
+# use erased_report::ErasedReport;
+# use serde::{Deserialize, Serialize};
+# #[derive(Deserialize, Serialize)] struct SendEmail;
+# #[derive(Clone)]
+# struct AppContext;
+# impl BackgroundJob for SendEmail {
+#     const TYPE: &str = "send_email";
+#     const QUEUE: &str = "email";
+#     type Context = AppContext;
+#     async fn run(&self, _: AppContext) -> Result<(), ErasedReport> { Ok(()) }
+# }
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let client = async_nats::connect("nats://localhost:4222").await?;
+let jetstream = jetstream::new(client);
+let stream = jetstream.create_stream(stream_config("EDEN_JOBS")).await?;
+let registry = JobRegistry::new().register::<SendEmail>();
+# let _ = (stream, registry);
+# Ok(()) }
+```

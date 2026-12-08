@@ -1,10 +1,9 @@
 use std::fmt;
 use tokio::sync::watch;
 
-/// A notification object that allows for graceful shutdown coordination across
-/// all Eden's concurrent services.
+/// Broadcasts a shutdown signal across concurrent Eden services.
 ///
-/// Cloning this is cheap as it stores [`tokio::sync::watch`] internally.
+/// Clones share the same underlying [`tokio::sync::watch`] channel.
 ///
 /// # Example
 /// ```no_run

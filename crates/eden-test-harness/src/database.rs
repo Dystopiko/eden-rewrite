@@ -11,38 +11,34 @@
 //! # Running Tests
 //!
 //! Tests using this harness require dynamically generated test database environment variables.
-//! Instead of setting these manually, it should run in a command below:
+//! Instead of setting these manually, run the tests with:
 //!
 //! ```sh
 //! cargo xtask test
 //! ```
 //!
-//! This command above automatically calls [`prepare_template_db`], provisions the template schema,
+//! This command automatically calls [`prepare_template_db`], provisions the template schema,
 //! generates a temporary DDL file, and injects the required environment variables into the
 //! test runner.
 //!
 //! # How It Works
+//!
 //! **This scheme is copied from**:
-//! <https://github.com/rust-lang/crates.io/blob/837c386e9c79529707d1a7cbe063e01703cc3729/crates/crates_io_test_db/src/lib.rs>
+//! <https://github.com/rust-lang/crates.io/blob/837c386e9c79529707d1a7cbe063e01703cc3729/crates/crates_io_test_db/src/lib.rs>.
 //!
-//! 1. **Template Initialization** (*before test runner starts*):
-//!    - Calling [`prepare_template_db`] acquires a PostgreSQL advisory lock derived via CRC64 from
-//!      `TEMPLATE_SCHEMA` (`eden_test_template`) to prevent race conditions across parallel test
-//!      processes.
-//!    - It cleans up any leftover test schemas matching `eden_test_[a-z0-9]{16}` from prior runs.
-//!    - Pending Diesel migrations are applied to `eden_test_template`, and the resulting DDL
-//!      definitions are written to a temporary file.
+//! 1. Before the test runner starts, [`prepare_template_db`] acquires a PostgreSQL advisory lock
+//!    derived via CRC64 from `TEMPLATE_SCHEMA` (`eden_test_template`) so parallel test processes do
+//!    not race. It drops any leftover `eden_test_[a-z0-9]{16}` schemas from earlier runs, runs
+//!    pending Diesel migrations on `eden_test_template`, and writes the resulting DDL to a
+//!    temporary file.
 //!
-//! 2. **Fast Schema Allocation**:
-//!    - Calling [`TestDatabase::new`] generates a unique schema name (e.g. `eden_test_a1b2c3d4e5f6g7h8`).
-//!    - It replaces `eden_test_template` references in the cached DDL string with the new schema
-//!      name and batch-executes it on PostgreSQL, setting up all tables in milliseconds without
-//!      re-running migrations.
-//!    - The connection URL incorporates `options=--search_path=<schema>,public` so all Diesel
-//!      queries automatically scope to the test schema.
+//! 2. Each [`TestDatabase::new`] call generates a unique schema name (such as
+//!    `eden_test_a1b2c3d4e5f6g7h8`), replaces `eden_test_template` in the cached DDL with that name,
+//!    and batch-executes it on PostgreSQL instead of re-running migrations. The connection URL sets
+//!    `options=--search_path=<schema>,public` so Diesel queries scope to that schema.
 //!
-//! 3. **Automatic Cleanup**:
-//!    - When a [`TestDatabase`] goes out of scope, its [`Drop`] implementation executes `DROP SCHEMA IF EXISTS "<schema>" CASCADE`, ensuring complete isolation between tests.
+//! 3. When a [`TestDatabase`] is dropped, its [`Drop`] implementation runs
+//!    `DROP SCHEMA IF EXISTS "<schema>" CASCADE` to isolate each test.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -70,9 +66,9 @@ const TEST_SCHEMA_PREFIX: &str = "eden_test_";
 /// Name of the PostgreSQL template schema used for replaying migrations.
 const TEMPLATE_SCHEMA: &str = "eden_test_template";
 
-/// An isolated PostgreSQL test database schema instance.
+/// An isolated PostgreSQL test database schema.
 ///
-/// Automatically drops the allocated PostgreSQL schema when dropped.
+/// Drops the allocated schema when dropped.
 #[derive(Debug)]
 pub struct TestDatabase {
     schema: String,
@@ -80,11 +76,11 @@ pub struct TestDatabase {
 }
 
 impl TestDatabase {
-    /// Creates a new isolated test database schema populated with the template DDL.
+    /// Creates a test schema populated with the template DDL.
     ///
     /// # Panics
     ///
-    /// Panics if test environment variables provisioned by `cargo xtask test` are missing
+    /// Panics if the test environment variables set by `cargo xtask test` are missing
     /// or if replaying the template DDL fails.
     #[instrument]
     pub fn new() -> Self {
@@ -102,11 +98,11 @@ impl TestDatabase {
         test_db
     }
 
-    /// Creates a new empty test database schema without replaying template DDL.
+    /// Creates an empty test schema without replaying the template DDL.
     ///
     /// # Panics
     ///
-    /// Panics if test environment variables provisioned by `cargo xtask test` are missing
+    /// Panics if the test environment variables set by `cargo xtask test` are missing
     /// or if creating the schema fails.
     #[instrument]
     pub fn empty() -> Self {
@@ -121,13 +117,13 @@ impl TestDatabase {
         test_db
     }
 
-    /// Returns the automatically configured database connection URL string.
+    /// Returns the connection URL for this test schema.
     #[must_use]
     pub fn url(&self) -> &str {
         self.url.as_str()
     }
 
-    /// Returns the schema name allocated for this test database instance.
+    /// Returns the schema name allocated for this test database.
     #[must_use]
     pub fn schema(&self) -> &str {
         &self.schema
@@ -139,11 +135,11 @@ impl TestDatabase {
         &self.schema
     }
 
-    /// Establishes a new Diesel [`PgConnection`] connected to this test database schema.
+    /// Opens a Diesel [`PgConnection`] connected to this test schema.
     ///
     /// # Panics
     ///
-    /// This function will panic if connecting to the database fails.
+    /// Panics if connecting to the database fails.
     #[instrument(skip(self))]
     pub fn connect(&self) -> PgConnection {
         PgConnection::establish(self.url()).expect("failed to connect to the database")
@@ -313,7 +309,7 @@ fn compute_lock_key(name: &str) -> i64 {
     hasher.finalize() as i64
 }
 
-/// Singleton context managing process environment variable state and template DDL string.
+/// Process-wide base URL and template DDL loaded from environment variables.
 struct TestContext {
     base_url: Url,
     template_ddl: String,

@@ -55,10 +55,7 @@ where
         }
     }
 
-    /// Adds a [`BackgroundJob`] type so the worker knows how to handle it.
-    ///
-    /// Internally wraps the job in a type-erased closure that takes care of
-    /// deserialization and dispatching to [`BackgroundJob::run`].
+    /// Registers a [`BackgroundJob`] type so workers can deserialize and run it.
     pub fn register<J>(mut self) -> Self
     where
         J: BackgroundJob<Context = C>,

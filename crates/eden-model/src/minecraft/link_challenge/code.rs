@@ -5,29 +5,29 @@ use sha2::{Digest, Sha256};
 
 /// A challenge code for Bedrock players who cannot open clickable links.
 ///
-/// Bedrock players memorize a sequence of 4–6 space-separated rainbow colors
-/// (e.g. `red orange blue green`) and type them into Discord to prove they
-/// control both their Minecraft and Discord accounts.
+/// Bedrock players memorize 4 to 6 space-separated rainbow colors
+/// (such as `red orange blue green`) and send them to the Discord bot to prove
+/// they control both accounts.
 ///
-/// The inner value is wrapped in [`SecretString`] so it is zeroized on drop
-/// and never accidentally leaked through formatting.
+/// Stored in [`SecretString`] so the code is zeroized on drop and redacted from
+/// `Debug` and `Display` output.
 pub struct ChallengeCode(SecretString);
 
-/// Colors of the rainbow (per README.md specification §2).
+/// Colors of the rainbow (per the README account-linking flow).
 static RAINBOW_COLORS: &[&str] = &["red", "orange", "yellow", "green", "blue", "violet", "pink"];
 
 const MIN_COLORS: usize = 4;
 const MAX_COLORS: usize = 6;
 
-/// Domain prefix prepended to the raw code before hashing, ensuring that
-/// SHA-256 digests are scoped to this specific use-case.
+/// Domain prefix prepended before hashing so SHA-256 digests stay scoped to
+/// Bedrock link challenges.
 const HASH_DOMAIN: &[u8] = b"eden_bedrock_challenge_code_";
 
 impl ChallengeCode {
-    /// Parses user input into a validated [`ChallengeCode`].
+    /// Parses user input into a [`ChallengeCode`].
     ///
-    /// Returns [`None`] if any word is not a recognized rainbow color or
-    /// the word count falls outside the valid range of 4–6.
+    /// Returns `None` if any word is not a recognized rainbow color or the word
+    /// count is outside 4 to 6.
     pub fn parse(input: &str) -> Option<Self> {
         let words: Vec<&str> = input.split(' ').collect();
 
@@ -41,10 +41,7 @@ impl ChallengeCode {
         Some(Self(SecretString::new(input.to_owned().into_boxed_str())))
     }
 
-    /// Generates a random challenge code of 4–6 space-separated rainbow colors.
-    ///
-    /// This operation is infallible because the color pool is statically
-    /// defined and non-empty.
+    /// Generates a random challenge code of 4 to 6 space-separated rainbow colors.
     #[must_use]
     pub fn generate() -> Self {
         let mut rng = rand::rng();
@@ -61,10 +58,7 @@ impl ChallengeCode {
         Self(SecretString::new(chosen.join(" ").into_boxed_str()))
     }
 
-    /// Produces a domain-separated SHA-256 hash of this challenge code.
-    ///
-    /// The hash is prefixed with `eden_bedrock_challenge_code_` to prevent
-    /// cross-protocol collisions.
+    /// Hashes this code with SHA-256 using the `eden_bedrock_challenge_code_` domain prefix.
     #[must_use]
     pub fn hash(&self) -> HashedChallengeCode {
         let mut hasher = Sha256::new();
@@ -95,10 +89,8 @@ impl fmt::Display for ChallengeCode {
     }
 }
 
-/// A domain-separated SHA-256 digest of a [`ChallengeCode`].
-///
-/// Used to store and compare challenge codes without retaining the
-/// plaintext in the database.
+/// Domain-separated SHA-256 digest of a [`ChallengeCode`] for storage and
+/// comparison without keeping the plaintext code.
 pub struct HashedChallengeCode(SecretSlice<u8>);
 
 impl HashedChallengeCode {
@@ -114,7 +106,7 @@ impl HashedChallengeCode {
         hex::encode(self.as_bytes())
     }
 
-    /// Returns `true` if this hash matches another challenge code's hash.
+    /// Returns `true` if `other` hashes to this digest.
     #[must_use]
     pub fn verify(&self, other: &ChallengeCode) -> bool {
         let candidate = other.hash();

@@ -2,9 +2,8 @@
 //!
 //! Type-erased wrapper for [`error_stack::Report`] that erases the generic context type parameter.
 //!
-//! [`ErasedReport`] enables storing error reports without needing to know or preserve the static
-//! context type `C`, while keeping the internal frame chain, attachments, and downcasting
-//! functionality fully functional.
+//! [`ErasedReport`] lets callers store and pass error reports without knowing the static context
+//! type `C`, while keeping the frame chain, attachments, and downcasting working.
 //!
 //! ## Example
 //! ```rust
@@ -40,15 +39,15 @@
 //!
 //! Type erasure is achieved by transmuting a [`Report<C>`] into [`Report<()>`].
 //!
-//! Across all context types `C`, `Report<C>` maintains an identical memory layout. The context type
-//! parameter is solely used as a `PhantomData<fn() -> *const C>` marker, while the underlying error
-//! frame tree is opaque and layout-compatible across all `Report` instances.
+//! Across all context types `C`, `Report<C>` has the same memory layout. The context type
+//! parameter is only a `PhantomData<fn() -> *const C>` marker, and the underlying error frame tree
+//! is layout-compatible across `Report` instances.
 
 use core::fmt;
 use error_stack::Report;
 use std::{error::Error, ops::ControlFlow};
 
-/// A type-erased wrapper for [`error_stack::Report`] that erases the context type `C`.
+/// An [`error_stack::Report`] with its context type `C` erased.
 #[must_use]
 pub struct ErasedReport {
     report: Report<()>,
@@ -204,14 +203,12 @@ impl fmt::Display for ErasedReport {
     }
 }
 
-/// Extension trait for converting a `Result<T, C>` into `Result<T, ErasedReport>`,
-/// erasing the context type parameter from the error.
+/// Converts a `Result<T, C>` into `Result<T, ErasedReport>`.
 ///
-/// This is useful when results of varying `C` types need to be stored, returned,
-/// or passed through a layer that should not depend on a specific context type.
+/// Use this when callers need to return or store errors of different `C` types behind one error
+/// type.
 pub trait IntoErasedReportExt<T> {
-    /// Converts a `Result<T, C>` into `Result<T, ErasedReport>`, erasing the context type
-    /// parameter from the error.
+    /// Wraps the `Err` value in an [`ErasedReport`].
     fn erase_report(self) -> Result<T, ErasedReport>;
 }
 
@@ -226,14 +223,12 @@ where
     }
 }
 
-/// Extension trait for converting a `Result<T, Report<C>>` into `Result<T, ErasedReport>`,
-/// erasing the context type parameter from the error.
+/// Converts a `Result<T, Report<C>>` into `Result<T, ErasedReport>`.
 ///
-/// This is useful when results of varying `Report<C>` types need to be stored,
-/// returned, or passed through a layer that should not depend on a specific context type.
+/// Use this when callers need to return or store `Report<C>` errors of different `C` types behind
+/// one error type.
 pub trait EraseReportExt<T> {
-    /// Converts a `Result<T, Report<C>>` into `Result<T, ErasedReport>`, erasing the context type
-    /// parameter from the error.
+    /// Erases the context type `C` from the `Err` report.
     fn erase_report(self) -> Result<T, ErasedReport>;
 }
 

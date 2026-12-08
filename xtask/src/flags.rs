@@ -8,23 +8,18 @@ xflags::xflags! {
 
     /// Utility and build tasks for the Eden backend repository.
     cmd xtask {
-        /// Runs unit tests across workspace crates with insta snapshot integration.
+        /// Runs workspace tests with insta snapshot reporting.
         ///
-        /// Automatically falls back to `cargo test` if `cargo-nextest` is requested
-        /// but not installed on the system.
-        ///
-        /// This command requires `DATABASE_URL` to be set in order to run this command,
-        /// and PostgreSQL client utilities (specifically `pg_dump`) to be installed and
-        /// accessible in `PATH`.
+        /// Falls back to `cargo test` if `cargo-nextest` is requested but not installed.
+        /// Requires `DATABASE_URL` to be set and PostgreSQL client tools (specifically
+        /// `pg_dump`) to be in `PATH`.
         cmd test {
-            /// Uses `cargo-nextest` as the test runner instead of standard `cargo test`.
+            /// Run tests with `cargo-nextest` instead of `cargo test`.
             ///
-            /// Can also be enabled by setting the `EDEN_XTASK_USE_NEXTEST=1` environment variable.
+            /// Can also be enabled by setting `EDEN_XTASK_USE_NEXTEST=1`.
             optional --nextest
 
-            /// Specific crate name to test.
-            ///
-            /// If omitted, tests are executed across all workspace crates.
+            /// Crate name passed to `cargo -p`. Runs all workspace crates when omitted.
             optional krate: String
         }
     }

@@ -2,14 +2,14 @@ use error_stack::{Report, ResultExt};
 use std::path::PathBuf;
 use thiserror::Error;
 
-/// Errors that can occur when working with environment variables.
+/// Errors returned when reading or parsing environment variables.
 #[derive(Debug, Error)]
 pub enum VarError {
     /// The environment variable is not set.
     #[error("{variable:?} environment variable is not set")]
     NotPresent { variable: String },
 
-    /// The environment variable is not set.
+    /// The environment variable contains invalid UTF-8.
     #[error("{variable:?} environment variable contains invalid UTF-8")]
     InvalidUTF8 { variable: String },
 
@@ -28,9 +28,9 @@ pub enum VarError {
 
 /// Loads environment variables from a `.env` file.
 ///
-/// This function will search for a `.env` file in the current directory and its
-/// parents, loading the variables from it, afterwards it may return the path of
-/// where it is loaded from.
+/// This function searches for a `.env` file in the current directory and its
+/// parents, loads its variables, and returns the path it was loaded from (or
+/// `None` if no `.env` file was found).
 ///
 /// If a variable is already set in the environment, its value will not be changed.
 #[track_caller]
@@ -42,7 +42,7 @@ pub fn load() -> VarResult<Option<PathBuf>> {
     }
 }
 
-/// Retrieves an optional environment variable by key.
+/// Reads an environment variable, returning `Ok(None)` if it is not set.
 #[track_caller]
 pub fn var(key: &str) -> VarResult<Option<String>> {
     match dotenvy::var(key) {
@@ -52,14 +52,13 @@ pub fn var(key: &str) -> VarResult<Option<String>> {
     }
 }
 
-/// Retrieves a required environment variable by key.
+/// Reads a required environment variable, returning [`VarError::NotPresent`] if it is not set.
 #[track_caller]
 pub fn required_var(key: &str) -> VarResult<String> {
     dotenvy::var(key).map_err(|error| from_dotenvy_error(key, error))
 }
 
-/// Retrieves an optional environment variable and parses it into
-/// a specified generic type.
+/// Reads an optional environment variable and parses it with [`FromStr`](std::str::FromStr).
 #[track_caller]
 pub fn var_parsed<T>(key: &str) -> VarResult<Option<T>>
 where
@@ -76,8 +75,7 @@ where
     })
 }
 
-/// Retrieves a required environment variable and parses it into
-/// a specified generic type.
+/// Reads a required environment variable and parses it with [`FromStr`](std::str::FromStr).
 #[track_caller]
 pub fn required_var_parsed<T>(key: &str) -> VarResult<T>
 where
@@ -92,7 +90,7 @@ where
     }
 }
 
-/// Convenient [`Result`] wrapper with [`Report<VarError`] inserted
+/// Convenient [`Result`] wrapper with [`Report<VarError>`] inserted
 /// automatically as an error type.
 type VarResult<T> = Result<T, Report<VarError>>;
 
