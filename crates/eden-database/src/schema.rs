@@ -35,8 +35,8 @@ diesel::table! {
         priority -> Int2,
         attempts -> Int4,
         run_at -> Timestamptz,
-        locked_until -> Nullable<Timestamptz>,
         last_error -> Nullable<Text>,
+        expected_finish_time -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
         updated_at -> Nullable<Timestamptz>,
     }
@@ -76,4 +76,8 @@ diesel::table! {
     }
 }
 
-diesel::allow_tables_to_appear_in_same_query!(background_jobs, mc_link_challenges, members,);
+diesel::allow_tables_to_appear_in_same_query!(
+    background_jobs,
+    mc_link_challenges,
+    members,
+);

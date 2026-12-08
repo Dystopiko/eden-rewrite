@@ -1,6 +1,7 @@
 CREATE TYPE background_job_status_enum AS enum (
+    'scheduled',
+    'running',
     'completed',
-    'pending',
     'failed'
 );
 
@@ -18,11 +19,18 @@ CREATE TABLE background_jobs (
     -- must be the same on every retry of the same operation.
     operation_id varchar(255),
 
-    status background_job_status_enum NOT NULL DEFAULT 'pending',
+    status background_job_status_enum NOT NULL DEFAULT 'scheduled',
     priority int2 NOT NULL DEFAULT 0,
     attempts int4 NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     run_at timestamptz NOT NULL DEFAULT now(),
     last_error text,
+
+    -- Latest time by which a `job_type` must finish. If this time has passed and the Eden
+    -- system has not responded to the job properly, the job is considered hung and must be
+    -- queued again.
+    --
+    -- This field replaces `locked_until` as of commit af735af.
+    expected_finish_time timestamptz,
 
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz,
@@ -33,4 +41,5 @@ CREATE TABLE background_jobs (
 
 CREATE INDEX background_jobs_claim_idx
     ON background_jobs (priority DESC, run_at)
-    WHERE status = 'pending';
+    -- expected_finish_time is included as a factor of which job to be claimed next
+    WHERE status = 'running' OR (status = 'scheduled' AND expected_finish_time IS NOT NULL);

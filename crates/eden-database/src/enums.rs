@@ -52,9 +52,13 @@ pub enum McEdition {
 #[ExistingTypePath = "crate::schema::sql_types::BackgroundJobStatusEnum"]
 #[DbValueStyle = "snake_case"]
 pub enum BackgroundJobStatus {
-    /// The job is waiting for a worker, waiting for its `run_at`, or being run under a lease.
+    /// The job has been successfully scheduled, therefore it waits
+    /// for a worker to run after its `run_at`.
     #[default]
-    Pending,
+    Scheduled,
+
+    /// The job is in work-in-progress.
+    Running,
 
     /// The job is successfully completed, and therefore marked as completed.
     Completed,
