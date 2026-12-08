@@ -177,13 +177,13 @@ fn test_claim_next_skips_job_locked_by_another_claim() {
 fn test_complete_marks_running_job_completed() {
     let db = TestDatabase::new();
     let mut conn = db.connect();
-    let id = insert(&mut conn, "ping", 0, None);
-    BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap();
+    insert(&mut conn, "ping", 0, None);
+    let job = claim(&mut conn);
 
-    assert!(BackgroundJob::complete(&mut conn, id).unwrap());
-    assert!(!BackgroundJob::complete(&mut conn, id).unwrap());
+    assert!(BackgroundJob::complete(&mut conn, job.id, job.attempts).unwrap());
+    assert!(!BackgroundJob::complete(&mut conn, job.id, job.attempts).unwrap());
 
-    let job = BackgroundJob::find(&mut conn, id).unwrap().unwrap();
+    let job = BackgroundJob::find(&mut conn, job.id).unwrap().unwrap();
     assert_eq!(job.status, BackgroundJobStatus::Completed);
     assert_eq!(job.expected_finish_time, None);
     assert_eq!(job.last_error, None);
@@ -195,39 +195,54 @@ fn test_complete_rejects_unclaimed_job() {
     let mut conn = db.connect();
     let id = insert(&mut conn, "ping", 0, None);
 
-    assert!(!BackgroundJob::complete(&mut conn, id).unwrap());
-    assert!(!BackgroundJob::complete(&mut conn, Uuid::new_v4()).unwrap());
+    assert!(!BackgroundJob::complete(&mut conn, id, 0).unwrap());
+    assert!(!BackgroundJob::complete(&mut conn, Uuid::new_v4(), 0).unwrap());
 }
 
 #[test]
 fn test_complete_rejects_job_past_its_deadline() {
     let db = TestDatabase::new();
     let mut conn = db.connect();
-    let id = insert(&mut conn, "ping", 0, None);
-    BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap();
-    set_deadline(&mut conn, id, from_now(-TimeDelta::seconds(1)));
+    insert(&mut conn, "ping", 0, None);
+    let job = claim(&mut conn);
+    set_deadline(&mut conn, job.id, from_now(-TimeDelta::seconds(1)));
 
-    assert!(!BackgroundJob::complete(&mut conn, id).unwrap());
+    assert!(!BackgroundJob::complete(&mut conn, job.id, job.attempts).unwrap());
 
-    let job = BackgroundJob::find(&mut conn, id).unwrap().unwrap();
+    let job = BackgroundJob::find(&mut conn, job.id).unwrap().unwrap();
     assert_eq!(job.status, BackgroundJobStatus::Running);
+}
+
+#[test]
+fn test_complete_rejects_stale_attempt_of_reclaimed_job() {
+    let db = TestDatabase::new();
+    let mut conn = db.connect();
+    insert(&mut conn, "ping", 0, None);
+
+    let stale = claim(&mut conn);
+    set_deadline(&mut conn, stale.id, from_now(-TimeDelta::seconds(1)));
+    let current = claim(&mut conn);
+
+    assert!(!BackgroundJob::complete(&mut conn, stale.id, stale.attempts).unwrap());
+    assert!(!BackgroundJob::fail(&mut conn, stale.id, stale.attempts, "late").unwrap());
+    assert!(BackgroundJob::complete(&mut conn, current.id, current.attempts).unwrap());
 }
 
 #[test]
 fn test_fail_keeps_job_from_being_claimed() {
     let db = TestDatabase::new();
     let mut conn = db.connect();
-    let id = insert(&mut conn, "ping", 0, None);
-    BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap();
+    insert(&mut conn, "ping", 0, None);
+    let job = claim(&mut conn);
 
-    assert!(BackgroundJob::fail(&mut conn, id, "boom").unwrap());
+    assert!(BackgroundJob::fail(&mut conn, job.id, job.attempts, "boom").unwrap());
 
-    let job = BackgroundJob::find(&mut conn, id).unwrap().unwrap();
+    let job = BackgroundJob::find(&mut conn, job.id).unwrap().unwrap();
     assert_eq!(job.status, BackgroundJobStatus::Failed);
     assert_eq!(job.expected_finish_time, None);
     assert_eq!(job.last_error.as_deref(), Some("boom"));
 
-    set_deadline(&mut conn, id, from_now(-TimeDelta::seconds(1)));
+    set_deadline(&mut conn, job.id, from_now(-TimeDelta::seconds(1)));
     assert_eq!(
         BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap(),
         None
@@ -235,11 +250,21 @@ fn test_fail_keeps_job_from_being_claimed() {
 }
 
 #[test]
-fn test_fail_returns_false_for_missing_job() {
+fn test_fail_rejects_job_that_is_not_running() {
     let db = TestDatabase::new();
     let mut conn = db.connect();
+    insert(&mut conn, "ping", 0, None);
+    let job = claim(&mut conn);
+    BackgroundJob::complete(&mut conn, job.id, job.attempts).unwrap();
 
-    assert!(!BackgroundJob::fail(&mut conn, Uuid::new_v4(), "boom").unwrap());
+    let unclaimed = insert(&mut conn, "ping", 0, None);
+
+    assert!(!BackgroundJob::fail(&mut conn, job.id, job.attempts, "boom").unwrap());
+    assert!(!BackgroundJob::fail(&mut conn, unclaimed, 0, "boom").unwrap());
+    assert!(!BackgroundJob::fail(&mut conn, Uuid::new_v4(), 0, "boom").unwrap());
+
+    let job = BackgroundJob::find(&mut conn, job.id).unwrap().unwrap();
+    assert_eq!(job.status, BackgroundJobStatus::Completed);
 }
 
 #[test]
@@ -250,31 +275,28 @@ fn test_aggregates_counts_jobs_by_state() {
     insert(&mut conn, "ping", 0, None);
     insert(&mut conn, "ping", 0, Some(from_now(TimeDelta::hours(1))));
 
-    let running = insert(&mut conn, "ping", 10, None);
-    BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap();
+    insert(&mut conn, "ping", 10, None);
+    claim(&mut conn);
 
-    let hung = insert(&mut conn, "ping", 10, None);
-    BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap();
+    insert(&mut conn, "ping", 10, None);
+    let hung = claim(&mut conn);
 
-    let failed = insert(&mut conn, "ping", 10, None);
-    BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap();
-    BackgroundJob::fail(&mut conn, failed, "boom").unwrap();
+    insert(&mut conn, "ping", 10, None);
+    let failed = claim(&mut conn);
+    BackgroundJob::fail(&mut conn, failed.id, failed.attempts, "boom").unwrap();
 
-    let completed = insert(&mut conn, "ping", 10, None);
-    BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT).unwrap();
-    BackgroundJob::complete(&mut conn, completed).unwrap();
+    insert(&mut conn, "ping", 10, None);
+    let completed = claim(&mut conn);
+    BackgroundJob::complete(&mut conn, completed.id, completed.attempts).unwrap();
 
     // Expired last, because any claim after this would recover the hung job.
-    set_deadline(&mut conn, hung, from_now(-TimeDelta::seconds(1)));
+    set_deadline(&mut conn, hung.id, from_now(-TimeDelta::seconds(1)));
     insert(&mut conn, "pong", 0, None);
 
     let counts = BackgroundJob::aggregates(&mut conn, KEYS).unwrap();
     assert_eq!(counts.pending, 1);
     assert_eq!(counts.scheduled, 1);
-    assert_eq!(
-        counts.running, 2,
-        "running counts {running} and the hung {hung}"
-    );
+    assert_eq!(counts.running, 2, "a hung job also counts as running");
     assert_eq!(counts.failed, 1);
     assert_eq!(counts.hanged, 1);
 }
@@ -307,6 +329,12 @@ fn insert(
         .execute(conn)
         .unwrap()
         .expect("job should be inserted")
+}
+
+fn claim(conn: &mut PgConnection) -> BackgroundJob {
+    BackgroundJob::claim_next(conn, KEYS, TIMEOUT)
+        .unwrap()
+        .expect("a job should be claimable")
 }
 
 /// Moves a job's deadline, such as into the past to make a running job hung.

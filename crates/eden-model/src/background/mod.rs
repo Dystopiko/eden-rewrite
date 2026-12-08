@@ -9,9 +9,9 @@ use diesel::{
     prelude::*,
     sql_types::Timestamptz,
 };
-use eden_database::enums::BackgroundJobStatus;
 use eden_database::functions::interval_secs;
 use eden_database::schema::background_jobs;
+use eden_database::{enums::BackgroundJobStatus, functions::coalesce};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -61,7 +61,7 @@ pub struct QueueAggregates {
     /// Jobs waiting to run at their `run_at`, including delayed and backed-off jobs.
     pub scheduled: i64,
 
-    /// Number of jobs running right now.
+    /// Number of jobs running right now, including hung ones.
     pub running: i64,
 
     /// Jobs that were given up on and stay in the table for inspection.
@@ -151,12 +151,17 @@ impl BackgroundJob {
 
     /// Marks a job as completed by status.
     ///
+    /// `attempts` must be the value [`BackgroundJob::claim_next`] returned with the job. A hung job
+    /// can be claimed again while its first worker is still running it, and the attempt number
+    /// keeps that first worker from completing the newer attempt.
+    ///
     /// Returns `false` if the job is already marked completed, not running, past
-    /// its expected finish time, or does not exist.
-    pub fn complete(conn: &mut PgConnection, id: Uuid) -> QueryResult<bool> {
+    /// its expected finish time, claimed again since `attempts`, or does not exist.
+    pub fn complete(conn: &mut PgConnection, id: Uuid, attempts: i32) -> QueryResult<bool> {
         let condition = background_jobs::status
             .eq(BackgroundJobStatus::Running)
             .and(background_jobs::id.eq(id))
+            .and(background_jobs::attempts.eq(attempts))
             .and(background_jobs::expected_finish_time.gt(now));
 
         diesel::update(background_jobs::table)
@@ -173,10 +178,24 @@ impl BackgroundJob {
 
     /// Marks a job as failed by status, so no worker can claim it again.
     ///
-    /// Returns `false` if the job is not updated.
-    pub fn fail(conn: &mut PgConnection, id: Uuid, error: &str) -> QueryResult<bool> {
+    /// `attempts` must be the value [`BackgroundJob::claim_next`] returned with the job, for the
+    /// same reason as in [`BackgroundJob::complete`].
+    ///
+    /// Returns `false` if the job is not running, claimed again since `attempts`, or does not
+    /// exist.
+    pub fn fail(
+        conn: &mut PgConnection,
+        id: Uuid,
+        attempts: i32,
+        error: &str,
+    ) -> QueryResult<bool> {
+        let condition = background_jobs::status
+            .eq(BackgroundJobStatus::Running)
+            .and(background_jobs::id.eq(id))
+            .and(background_jobs::attempts.eq(attempts));
+
         diesel::update(background_jobs::table)
-            .filter(background_jobs::id.eq(id))
+            .filter(condition)
             .set((
                 background_jobs::status.eq(BackgroundJobStatus::Failed),
                 background_jobs::expected_finish_time.eq(None::<Timestamp>),
@@ -189,7 +208,7 @@ impl BackgroundJob {
 
     /// Counts the jobs in each state for the job types listed in `keys`.
     ///
-    /// Each key has the form `<queue>.<job_type>`, the same form [`queue_job_key`] builds.
+    /// Each key has the form `<queue>.<job_type>`, the same form `queue_job_key` builds.
     /// Jobs whose queue and type match no key are left out of every count.
     pub fn aggregates(conn: &mut PgConnection, keys: &[&str]) -> QueryResult<QueueAggregates> {
         let is_pending = background_jobs::status
@@ -230,9 +249,7 @@ pub struct NewBackgroundJob<'a> {
     pub job_type: &'a str,
     pub payload: &'a serde_json::Value,
 
-    /// When the job should run. It defaults to [`now`] if not set.
-    ///
-    /// [`now`]: Timestamp::now
+    /// When the job should run. It defaults to database's [`now`] if not set.
     pub run_at: Option<Timestamp>,
 
     /// It allows for identification of which logical operation was done for the job,
@@ -262,7 +279,7 @@ impl<'a> NewBackgroundJob<'a> {
     /// `None` carries no information about the existing job. Use [`BackgroundJob::find`] with the
     /// original ID if you need to get its current state.
     pub fn execute(&self, conn: &mut PgConnection) -> QueryResult<Option<Uuid>> {
-        let run_at = self.run_at.unwrap_or_else(Timestamp::now);
+        let run_at = coalesce(self.run_at, now);
         diesel::insert_into(background_jobs::table)
             .values((
                 background_jobs::id.eq(self.id),

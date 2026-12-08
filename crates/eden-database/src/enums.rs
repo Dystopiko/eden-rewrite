@@ -46,21 +46,19 @@ pub enum McEdition {
 }
 
 /// Lifecycle status of a stored background job.
-///
-/// A job that is currently running is still [`Pending`](BackgroundJobStatus::Pending).
 #[derive(Clone, Copy, DbEnum, Debug, Default, Eq, PartialEq)]
 #[ExistingTypePath = "crate::schema::sql_types::BackgroundJobStatusEnum"]
 #[DbValueStyle = "snake_case"]
 pub enum BackgroundJobStatus {
-    /// The job has been successfully scheduled, therefore it waits
-    /// for a worker to run after its `run_at`.
+    /// The job waits for a worker to claim it once its `run_at` has passed.
     #[default]
     Scheduled,
 
-    /// The job is in work-in-progress.
+    /// A worker has claimed the job and is expected to finish it before its
+    /// `expected_finish_time`.
     Running,
 
-    /// The job is successfully completed, and therefore marked as completed.
+    /// The job finished successfully.
     Completed,
 
     /// The job gave up after an error or exhausted its retries and is kept for inspection.

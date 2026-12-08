@@ -41,5 +41,6 @@ CREATE TABLE background_jobs (
 
 CREATE INDEX background_jobs_claim_idx
     ON background_jobs (priority DESC, run_at)
-    -- expected_finish_time is included as a factor of which job to be claimed next
-    WHERE status = 'running' OR (status = 'scheduled' AND expected_finish_time IS NOT NULL);
+    -- Covers both kinds of job that `claim_next` picks: scheduled jobs that are due, and running
+    -- jobs that have passed their `expected_finish_time`.
+    WHERE status IN ('scheduled', 'running');

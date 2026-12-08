@@ -1,10 +1,17 @@
 use diesel::{
     define_sql_function,
-    sql_types::{Double, Integer},
+    sql_types::{Double, Integer, Nullable, Timestamptz},
 };
 
 define_sql_function! {
-    /// PostgreSQL's `make_interval`.
+    /// PostgreSQL's [`coalesce`](https://www.postgresql.org/docs/19/functions-conditional.html#FUNCTIONS-COALESCE-NVL-IFNULL).
+    ///
+    /// Unlike in PostgreSQL, this function only accepts timestamps.
+    fn coalesce(arg0: Nullable<Timestamptz>, arg1: Timestamptz) -> Timestamptz;
+}
+
+define_sql_function! {
+    /// PostgreSQL's [`make_interval()`](https://www.postgresql.org/docs/current/functions-datetime.html).
     fn make_interval(
         years: Integer,
         months: Integer,
