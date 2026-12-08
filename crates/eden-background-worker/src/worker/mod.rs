@@ -3,7 +3,7 @@
 //! A [`JobWorker`] claims one due job at a time from PostgreSQL, resolves it through
 //! [`JobRegistry`], executes it with timeout and panic isolation, then records the outcome.
 
-use eden_database::background_job::{self, BackgroundJob as JobRow};
+use eden_model::background::{self, BackgroundJob as JobRow};
 use eden_signals::ShutdownSignal;
 use erased_report::ErasedReport;
 use error_stack::Report;
@@ -95,7 +95,7 @@ where
         let keys = self.keys.clone();
         let lease = self.lease;
         run_query(&self.pool, move |conn| {
-            background_job::claim_next(conn, &keys, lease)
+            background::claim_next(conn, &keys, lease)
         })
         .await
     }
@@ -164,11 +164,9 @@ where
     async fn record(&self, job: &JobRow, outcome: Outcome) {
         let (id, attempts) = (job.id, job.attempts);
         let result = run_query(&self.pool, move |conn| match outcome {
-            Outcome::Complete => background_job::complete(conn, id, attempts),
-            Outcome::Retry { delay, error } => {
-                background_job::retry(conn, id, attempts, delay, &error)
-            }
-            Outcome::Fail { error } => background_job::fail(conn, id, attempts, &error),
+            Outcome::Complete => background::complete(conn, id, attempts),
+            Outcome::Retry { delay, error } => background::retry(conn, id, attempts, delay, &error),
+            Outcome::Fail { error } => background::fail(conn, id, attempts, &error),
         })
         .await;
 

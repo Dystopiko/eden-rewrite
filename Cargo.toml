@@ -6,6 +6,7 @@ resolver = "3"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
+bon = "3.10.3"
 chrono = "0.4.45"
 error-stack = "0.8.0"
 futures-util = "0.3.33"

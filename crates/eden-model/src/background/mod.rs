@@ -1,14 +1,3 @@
-//! Queries for the `background_jobs` table, which backs `eden-background-worker`.
-//!
-//! A worker claims a job by taking a lease on it (`locked_until`) and incrementing `attempts`.
-//! [`complete`], [`retry`], and [`fail`] only touch a row whose `attempts` still equals the value
-//! returned by [`claim_next`]. When the lease expires and another worker claims the job, the
-//! earlier worker's result is dropped instead of overwriting the newer attempt.
-//!
-//! Every timestamp comes from the database clock (`now()`), so clock drift between workers does not
-//! affect scheduling. [`insert`] takes a plain connection, so it can run inside the caller's
-//! transaction and the job commits or rolls back together with the change that caused it.
-
 #![expect(
     clippy::redundant_field_names,
     reason = "QueryableByName emitted redundant field names"
@@ -16,16 +5,17 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use bon::Builder;
 use diesel::prelude::*;
 use diesel::sql_types::{
     Array, BigInt, Double, Int2, Int4, Jsonb, Nullable, Text, Uuid as SqlUuid,
 };
 use diesel::{PgConnection, QueryResult, sql_query};
+use eden_database::enums::BackgroundJobStatus;
+use eden_database::schema::background_jobs;
 use uuid::Uuid;
 
-use crate::enums::BackgroundJobStatus;
-use crate::schema::background_jobs;
+use crate::timestamp::Timestamp;
 
 /// A row of the `background_jobs` table.
 #[derive(Clone, Debug, PartialEq, Queryable, QueryableByName, Selectable)]
@@ -48,20 +38,20 @@ pub struct BackgroundJob {
     pub attempts: i32,
 
     /// Earliest time a worker may claim the job.
-    pub run_at: DateTime<Utc>,
+    pub run_at: Timestamp,
 
     /// End of the current worker's lease. It is null when no worker holds the job.
-    pub locked_until: Option<DateTime<Utc>>,
+    pub locked_until: Option<Timestamp>,
 
     /// Error of the most recent failed attempt.
     pub last_error: Option<String>,
 
-    pub created_at: DateTime<Utc>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub updated_at: Option<Timestamp>,
 }
 
 /// A job to insert with [`insert`].
-#[derive(Clone, Debug)]
+#[derive(Builder, Clone, Debug)]
 pub struct NewBackgroundJob<'a> {
     pub id: Uuid,
     pub queue: &'a str,

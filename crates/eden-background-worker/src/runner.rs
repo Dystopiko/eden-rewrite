@@ -3,7 +3,7 @@
 //! [`Runner`] owns configuration and job registration. [`RunHandle`] owns the running tasks and
 //! provides job counts, test draining, and graceful shutdown.
 
-use eden_database::background_job;
+use eden_model::background;
 use eden_signals::ShutdownSignal;
 use error_stack::Report;
 use std::time::Duration;
@@ -189,8 +189,8 @@ impl JobCounts {
     }
 }
 
-impl From<background_job::JobCounts> for JobCounts {
-    fn from(counts: background_job::JobCounts) -> Self {
+impl From<background::JobCounts> for JobCounts {
+    fn from(counts: background::JobCounts) -> Self {
         Self {
             pending: counts.pending.cast_unsigned(),
             scheduled: counts.scheduled.cast_unsigned(),
@@ -219,7 +219,7 @@ impl RunHandle {
     /// time of the query.
     pub async fn status(&self) -> Result<JobCounts, Report<RunnerError>> {
         let keys = self.keys.clone();
-        run_query(&self.pool, move |conn| background_job::counts(conn, &keys))
+        run_query(&self.pool, move |conn| background::counts(conn, &keys))
             .await
             .map(JobCounts::from)
             .map_err(|error| error.change_context(RunnerError::Inspect))

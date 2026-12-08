@@ -7,9 +7,9 @@ use diesel::prelude::*;
 use diesel::r2d2::{ConnectionManager, Pool};
 use diesel::sql_query;
 use eden_background_worker::{BackgroundJob, Enqueue, PgPool, Runner, enqueue};
-use eden_database::background_job::{self, BackgroundJob as JobRow, NewBackgroundJob};
 use eden_database::enums::BackgroundJobStatus;
 use eden_database::schema::background_jobs;
+use eden_model::background::{self, BackgroundJob as JobRow, NewBackgroundJob};
 use eden_test_harness::database::TestDatabase;
 use erased_report::ErasedReport;
 use serde::{Deserialize, Serialize};
@@ -120,7 +120,7 @@ async fn runs_every_enqueued_job_and_deletes_it() {
     assert_eq!(probe.runs(), 3);
     let keys = ["default.ping".to_string()];
     assert_eq!(
-        background_job::counts(&mut conn, &keys).unwrap(),
+        background::counts(&mut conn, &keys).unwrap(),
         Default::default()
     );
 }
@@ -287,7 +287,7 @@ async fn fails_invalid_payloads_without_running_them() {
     let db = TestDatabase::new();
     let mut conn = db.connect();
     let payload = json!({ "amount": "not a number" });
-    background_job::insert(
+    background::insert(
         &mut conn,
         &NewBackgroundJob {
             id: Uuid::new_v4(),
@@ -369,7 +369,7 @@ async fn keeps_working_after_a_job_panics() {
 
     assert_eq!(probe.runs(), 1);
     let keys = ["default.panics".to_string()];
-    assert_eq!(background_job::counts(&mut conn, &keys).unwrap().failed, 1);
+    assert_eq!(background::counts(&mut conn, &keys).unwrap().failed, 1);
 }
 
 #[derive(Deserialize, Serialize)]
@@ -515,7 +515,7 @@ async fn recovers_a_job_abandoned_by_a_crashed_worker() {
     drain(runner(&probe, &db).register::<Ping>()).await;
 
     assert_eq!(probe.runs(), 1);
-    assert!(background_job::find(&mut conn, id).unwrap().is_none());
+    assert!(background::find(&mut conn, id).unwrap().is_none());
 }
 
 #[tokio::test]

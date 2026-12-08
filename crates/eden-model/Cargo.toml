@@ -6,8 +6,8 @@ license = { workspace = true }
 
 [dependencies]
 eden-database = { path = "../eden-database" }
-eden-test-harness = { path = "../eden-test-harness" }
 
+bon = { workspace = true }
 chrono = { workspace = true }
 diesel = { workspace = true }
 error-stack = { workspace = true }
@@ -16,10 +16,14 @@ ipnet = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { version = "0.10.0" }
 secrecy = "0.10.3"
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 twilight-model = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+eden-test-harness = { path = "../eden-test-harness" }
 
 [lints]
 workspace = true

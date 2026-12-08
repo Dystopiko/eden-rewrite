@@ -1,7 +1,7 @@
 //! Inserting jobs into the PostgreSQL job table.
 
 use diesel::PgConnection;
-use eden_database::background_job::{self, NewBackgroundJob};
+use eden_model::background::{self, NewBackgroundJob};
 use error_stack::{Report, ResultExt};
 use std::time::Duration;
 use thiserror::Error;
@@ -123,7 +123,7 @@ where
             delay: self.delay,
         };
 
-        background_job::insert(conn, &new_job).change_context(EnqueueJobError::Database)
+        background::insert(conn, &new_job).change_context(EnqueueJobError::Database)
     }
 }
 
