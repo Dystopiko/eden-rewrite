@@ -256,6 +256,10 @@ fn capture_database_to_ddl(base_url: &Url, out: &mut dyn io::Write) -> Result<()
 }
 
 /// Drops leftover test schemas matching the [`TEST_SCHEMA_PREFIX`] pattern.
+#[expect(
+    clippy::redundant_field_names,
+    reason = "QueryableByName emitted redundant field names"
+)]
 fn cleanup_leftover_schemas(conn: &mut PgConnection) -> QueryResult<()> {
     #[derive(QueryableByName)]
     struct Schema {
@@ -380,6 +384,10 @@ fn generate_name() -> String {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::redundant_field_names,
+    reason = "QueryableByName emitted redundant field names"
+)]
 mod tests {
     use super::*;
 
