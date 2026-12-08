@@ -20,7 +20,6 @@
 **Backend**:
 - [Rust Programming Language](https://rust-lang.org) (2024 edition)
 - [PostgreSQL](https://postgresql.org)
-- [Kafka](https://kafka.apache.org)
 
 **Frontend**: TBD
 

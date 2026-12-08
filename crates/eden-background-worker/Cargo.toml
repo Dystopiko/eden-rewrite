@@ -3,13 +3,13 @@ name = "eden-background-worker"
 version = "0.1.0"
 edition = "2024"
 license = { workspace = true }
-readme = "README.md"
 
 [dependencies]
+eden-database = { path = "../eden-database" }
 eden-signals = { path = "../eden-signals" }
 erased-report = { path = "../erased-report" }
 
-bytes = "1.12.1"
+diesel = { workspace = true }
 error-stack = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
@@ -17,20 +17,10 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-
-[dependencies.async-nats]
-version = "0.50.0"
-default-features = false
-features = [
-    "crypto",
-    "jetstream",
-    "ring",
-    "server_2_10",
-    "server_2_14",
-]
+uuid = { workspace = true }
 
 [dev-dependencies]
-uuid = { workspace = true }
+eden-test-harness = { path = "../eden-test-harness" }
 
 [lints]
 workspace = true

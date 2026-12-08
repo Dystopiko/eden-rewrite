@@ -26,7 +26,7 @@ uuid = { version = "1.24.0", features = ["v4"] }
 # Diesel
 [workspace.dependencies.diesel]
 version = "=2.3.11"
-features = ["postgres", "chrono", "ipnet-address", "uuid"]
+features = ["postgres", "chrono", "ipnet-address", "r2d2", "serde_json", "uuid"]
 
 [workspace.dependencies.diesel_migrations]
 version = "=2.3.2"

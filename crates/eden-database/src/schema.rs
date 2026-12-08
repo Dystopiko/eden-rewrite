@@ -2,6 +2,10 @@
 
 pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "background_job_status_enum"))]
+    pub struct BackgroundJobStatusEnum;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "challenge_method_enum"))]
     pub struct ChallengeMethodEnum;
 
@@ -12,6 +16,30 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "mc_edition_enum"))]
     pub struct McEditionEnum;
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::BackgroundJobStatusEnum;
+
+    background_jobs (id) {
+        id -> Uuid,
+        #[max_length = 64]
+        queue -> Varchar,
+        #[max_length = 64]
+        job_type -> Varchar,
+        payload -> Jsonb,
+        #[max_length = 255]
+        operation_id -> Nullable<Varchar>,
+        status -> BackgroundJobStatusEnum,
+        priority -> Int2,
+        attempts -> Int4,
+        run_at -> Timestamptz,
+        locked_until -> Nullable<Timestamptz>,
+        last_error -> Nullable<Text>,
+        created_at -> Timestamptz,
+        updated_at -> Nullable<Timestamptz>,
+    }
 }
 
 diesel::table! {
@@ -47,3 +75,5 @@ diesel::table! {
         updated_at -> Nullable<Timestamptz>,
     }
 }
+
+diesel::allow_tables_to_appear_in_same_query!(background_jobs, mc_link_challenges, members,);

@@ -1,12 +1,11 @@
-use bytes::Bytes;
 use erased_report::ErasedReport;
-use serde_json::Error as DeserializeError;
+use serde_json::{Error as DeserializeError, Value};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{BackgroundJob, queue::job_key};
+use crate::{BackgroundJob, job::job_key};
 
 /// Maps job type names to their type-erased handlers.
 ///
@@ -84,6 +83,37 @@ where
         self.descriptors.keys().map(String::as_str)
     }
 
+    /// Returns the keys of the registered job types that belong to one of `queues`, or all keys
+    /// when `queues` is `None`.
+    pub(crate) fn keys(&self, queues: Option<&[String]>) -> Vec<String> {
+        let mut keys = self
+            .descriptors
+            .keys()
+            .filter(|key| {
+                let Some(queues) = queues else {
+                    return true;
+                };
+                let (queue, _) = key
+                    .split_once('.')
+                    .expect("registered keys contain a queue and a type separated by one period");
+                queues.iter().any(|selected| selected == queue)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+
+        keys.sort();
+        keys
+    }
+
+    /// Returns the longest timeout among the job types in `keys`.
+    pub(crate) fn max_timeout(&self, keys: &[String]) -> Duration {
+        keys.iter()
+            .filter_map(|key| self.descriptors.get(key))
+            .map(|descriptor| descriptor.timeout)
+            .max()
+            .unwrap_or_default()
+    }
+
     /// Retrieves the [`JobDescriptor`] for the given job type name, if registered.
     #[must_use]
     pub(crate) fn get(&self, job_key: &str) -> Option<&JobDescriptor<C>> {
@@ -121,7 +151,7 @@ where
         J: BackgroundJob<Context = C>,
     {
         let decode: Arc<DecodeFn<C>> = Arc::new(|ctx, payload| {
-            let job: J = serde_json::from_slice(&payload)?;
+            let job: J = serde_json::from_value(payload)?;
             Ok(Box::pin(async move { job.run(ctx).await }))
         });
 
@@ -133,14 +163,14 @@ where
         }
     }
 
-    pub fn decode(&self, context: C, payload: Bytes) -> Result<JobFuture, DeserializeError> {
+    pub fn decode(&self, context: C, payload: Value) -> Result<JobFuture, DeserializeError> {
         (self.decode)(context, payload)
     }
 }
 
 pub(crate) type JobFuture = Pin<Box<dyn Future<Output = Result<(), ErasedReport>> + Send>>;
 
-type DecodeFn<C> = dyn Fn(C, Bytes) -> Result<JobFuture, DeserializeError> + Send + Sync;
+type DecodeFn<C> = dyn Fn(C, Value) -> Result<JobFuture, DeserializeError> + Send + Sync;
 
 #[cfg(test)]
 mod tests {
@@ -169,7 +199,7 @@ mod tests {
         let context = Arc::new(AtomicUsize::new(0));
         let registry = JobRegistry::new().register::<Add>();
         let descriptor = registry.get("default.add").unwrap();
-        let payload = serde_json::to_vec(&Add(3)).unwrap().into();
+        let payload = serde_json::to_value(Add(3)).unwrap();
 
         descriptor
             .decode(context.clone(), payload)
@@ -186,7 +216,7 @@ mod tests {
         let registry = JobRegistry::new().register::<Add>();
         let descriptor = registry.get("default.add").unwrap();
 
-        let result = descriptor.decode(context, Bytes::from_static(b"null"));
+        let result = descriptor.decode(context, Value::Null);
         assert!(result.is_err());
     }
 

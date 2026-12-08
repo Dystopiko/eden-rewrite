@@ -1,48 +1,36 @@
-//! Worker-pool orchestration built on a shared JetStream pull consumer.
+//! Worker-pool orchestration.
 //!
-//! [`Runner`] owns configuration and job registration. [`RunHandle`] owns the
-//! running tasks and provides queue status, test draining, and graceful
-//! shutdown.
-use async_nats::jetstream::{Context, consumer::PullConsumer};
+//! [`Runner`] owns configuration and job registration. [`RunHandle`] owns the running tasks and
+//! provides job counts, test draining, and graceful shutdown.
+
+use eden_database::background_job;
 use eden_signals::ShutdownSignal;
-use error_stack::{Report, ResultExt};
+use error_stack::Report;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::task::JoinHandle;
 use tracing::{Instrument, debug};
 
-use crate::{
-    BackgroundJob, JobQueueStatus, JobRegistry, JobWorker, stream_config,
-    worker::{WorkerError, consumer_config, consumer_config_for, job_queue_status},
-};
-
-/// JetStream stream name used unless [`Runner::stream_name`] overrides it.
-pub const DEFAULT_STREAM_NAME: &str = "EDEN_JOBS";
-
-/// Durable consumer name used unless [`Runner::consumer_name`] overrides it.
-pub const DEFAULT_CONSUMER_NAME: &str = "eden-workers";
+use crate::{BackgroundJob, JobRegistry, PgPool, db::run_query, worker::JobWorker};
 
 const DEFAULT_WORKERS: usize = 1;
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STATUS_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Configures and starts a pool of background workers sharing one durable
-/// JetStream pull consumer.
+/// Configures and starts a pool of background workers sharing one connection pool.
 ///
-/// The runner consumes every queue by default. Use [`Runner::queues`] to
-/// restrict it. Each registered job must use `C` as its
-/// [`BackgroundJob::Context`].
+/// The runner consumes every queue by default. Use [`Runner::queues`] to restrict it. Each
+/// registered job must use `C` as its [`BackgroundJob::Context`].
 ///
-/// Starting a runner creates the configured stream if it does not exist and
-/// creates or updates its durable consumer. It then spawns the configured
-/// number of [`JobWorker`] tasks.
+/// The runner only claims job types that were registered with it. Jobs of other types stay in the
+/// table for a runner that knows them.
 #[must_use = "runners do not process jobs until they are started"]
 pub struct Runner<C> {
-    consumer_name: String,
     context: C,
-    jetstream: Context,
+    poll_interval: Duration,
+    pool: PgPool,
     queues: Option<Vec<String>>,
     registry: JobRegistry<C>,
-    stream_name: String,
     workers: usize,
 }
 
@@ -50,32 +38,30 @@ impl<C> Runner<C>
 where
     C: Clone + Send + Sync + 'static,
 {
-    /// Creates an all-queues, single-worker runner with the default stream and
-    /// consumer names.
-    pub fn new(context: C, jetstream: Context) -> Self {
+    /// Creates an all-queues, single-worker runner that polls every second.
+    ///
+    /// The pool needs at least as many connections as the runner has workers, or workers wait for
+    /// each other's connections.
+    pub fn new(context: C, pool: PgPool) -> Self {
         Self {
-            consumer_name: DEFAULT_CONSUMER_NAME.into(),
             context,
-            jetstream,
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            pool,
             queues: None,
             registry: JobRegistry::new(),
-            stream_name: DEFAULT_STREAM_NAME.into(),
             workers: DEFAULT_WORKERS,
         }
     }
 
-    /// Sets the durable consumer name shared by this runner's workers.
+    /// Sets how long an idle worker waits before it looks for a job again.
     ///
-    /// Use a stable name in production so delivery state survives restarts.
-    /// Tests should use a unique name to avoid sharing delivery state.
-    pub fn consumer_name(mut self, name: impl Into<String>) -> Self {
-        self.consumer_name = name.into();
+    /// A worker that just finished a job looks again immediately.
+    pub fn poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
         self
     }
 
     /// Restricts every worker in this runner to the selected queues.
-    ///
-    /// Queue names are deduplicated when the consumer configuration is built.
     ///
     /// # Panics
     ///
@@ -94,8 +80,8 @@ where
 
     /// Registers a job type that this runner can deserialize and execute.
     ///
-    /// Registration does not select the job's queue. Use [`Runner::queues`]
-    /// when this runner should consume only part of the registry.
+    /// Registration does not select the job's queue. Use [`Runner::queues`] when this runner
+    /// should consume only part of the registry.
     ///
     /// # Panics
     ///
@@ -108,19 +94,9 @@ where
         self
     }
 
-    /// Sets the JetStream stream name used by this runner.
+    /// Sets the number of worker tasks.
     ///
-    /// Changing the name does not change the stream subject, which remains
-    /// `eden.jobs.>`.
-    pub fn stream_name(mut self, name: impl Into<String>) -> Self {
-        self.stream_name = name.into();
-        self
-    }
-
-    /// Sets the number of worker tasks sharing the durable consumer.
-    ///
-    /// A single worker executes jobs sequentially. Additional workers allow
-    /// JetStream to distribute jobs concurrently.
+    /// A single worker executes jobs sequentially.
     ///
     /// # Panics
     ///
@@ -130,137 +106,160 @@ where
         self
     }
 
-    /// Creates the stream and durable consumer, then starts the worker pool.
+    /// Spawns the worker pool.
     ///
-    /// The returned run handle must be retained and shut down explicitly.
-    /// Dropping it detaches the spawned tasks.
-    pub async fn start(self) -> Result<RunHandle, Report<RunnerError>> {
-        let stream = self
-            .jetstream
-            .get_or_create_stream(stream_config(self.stream_name))
-            .await
-            .map_err(|error| Report::new(RunnerError::CreateStream).attach(error.to_string()))?;
-
-        let config = match self.queues {
-            Some(queues) => consumer_config_for(&self.consumer_name, queues),
-            None => consumer_config(&self.consumer_name),
-        };
-
-        let shutdown = ShutdownSignal::new();
-        let consumer = stream
-            .create_consumer(config)
-            .await
-            .map_err(|error| Report::new(RunnerError::CreateConsumer).attach(error.to_string()))?;
-
-        let mut workers = Vec::with_capacity(self.workers);
-        for id in 0..self.workers {
-            workers.push(
-                JobWorker::new(
-                    self.context.clone(),
-                    consumer.clone(),
-                    self.registry.clone(),
-                    shutdown.clone(),
-                )
-                .await
-                .change_context(RunnerError::CreateWorker)?,
-            );
-            debug!(worker.id = id, "created background worker");
+    /// The returned run handle must be retained and shut down explicitly. Dropping it detaches the
+    /// spawned tasks. This must be called from within a Tokio runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a selected queue has no registered job type, because its jobs would never run.
+    pub fn start(self) -> RunHandle {
+        if let Some(queues) = &self.queues {
+            for queue in queues {
+                let selected = std::slice::from_ref(queue);
+                assert!(
+                    !self.registry.keys(Some(selected)).is_empty(),
+                    "job queue {queue:?} has no registered job types"
+                );
+            }
         }
 
-        let handles = workers
-            .into_iter()
-            .enumerate()
-            .map(|(id, worker)| {
+        let keys = self.registry.keys(self.queues.as_deref());
+        let shutdown = ShutdownSignal::new();
+
+        let handles = (0..self.workers)
+            .map(|id| {
+                let worker = JobWorker::new(
+                    self.context.clone(),
+                    self.pool.clone(),
+                    self.registry.clone(),
+                    keys.clone(),
+                    self.poll_interval,
+                    shutdown.clone(),
+                );
+                debug!(worker.id = id, "starting background worker");
+
                 let span = tracing::info_span!("background_worker", worker.id = id);
                 tokio::spawn(worker.run().instrument(span))
             })
             .collect();
 
-        Ok(RunHandle {
-            consumer,
+        RunHandle {
             handles,
+            keys,
+            pool: self.pool,
             shutdown,
-        })
+        }
     }
 
-    /// Starts workers and returns after their selected queues are empty.
+    /// Starts workers and returns once no due or running jobs remain in the selected queues.
     ///
-    /// This is a convenience for `start().await?.wait_until_empty().await` and
-    /// is intended for tests. Enqueue all jobs before calling it and do not run
-    /// concurrent publishers while testing for emptiness.
+    /// This is a convenience for `start().wait_until_empty().await` and is intended for tests.
+    /// Enqueue all jobs before calling it and do not run concurrent publishers while testing for
+    /// emptiness.
     pub async fn run_until_empty(self) -> Result<(), Report<RunnerError>> {
-        self.start().await?.wait_until_empty().await
+        self.start().wait_until_empty().await
     }
 }
 
-/// Owns a running worker pool and its shared durable consumer.
+/// Number of jobs in each state, for the job types a runner claims.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct JobCounts {
+    /// Jobs a worker can claim now, including jobs whose lease expired.
+    pub pending: u64,
+
+    /// Jobs waiting for their scheduled time, such as delayed jobs and jobs in retry backoff.
+    pub scheduled: u64,
+
+    /// Jobs a worker is running.
+    pub running: u64,
+
+    /// Jobs that failed for good and stay in the table for inspection.
+    pub failed: u64,
+}
+
+impl JobCounts {
+    /// Returns whether no job is pending, scheduled, or running.
+    ///
+    /// Failed jobs do not count, because no worker will pick them up again.
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.pending == 0 && self.scheduled == 0 && self.running == 0
+    }
+}
+
+impl From<background_job::JobCounts> for JobCounts {
+    fn from(counts: background_job::JobCounts) -> Self {
+        Self {
+            pending: counts.pending.cast_unsigned(),
+            scheduled: counts.scheduled.cast_unsigned(),
+            running: counts.running.cast_unsigned(),
+            failed: counts.failed.cast_unsigned(),
+        }
+    }
+}
+
+/// Owns a running worker pool.
 ///
-/// Use [`RunHandle::shutdown`] for long-running services or
-/// [`RunHandle::wait_until_empty`] for finite test workloads.
+/// Use [`RunHandle::shutdown`] for long-running services or [`RunHandle::wait_until_empty`] for
+/// finite test workloads.
 #[must_use = "dropping the handle detaches its running background workers"]
 pub struct RunHandle {
-    consumer: PullConsumer,
-    handles: Vec<JoinHandle<Result<(), Report<WorkerError>>>>,
+    handles: Vec<JoinHandle<()>>,
+    keys: Vec<String>,
+    pool: PgPool,
     shutdown: ShutdownSignal,
 }
 
 impl RunHandle {
-    /// Reads the current pending and in-flight counts from JetStream.
+    /// Reads the current job counts from the database.
     ///
-    /// The result covers exactly the queues selected by this handle's durable
-    /// consumer and is only a snapshot at the time of the request.
-    pub async fn status(&self) -> Result<JobQueueStatus, Report<RunnerError>> {
-        job_queue_status(&self.consumer)
+    /// The result covers exactly the job types this runner claims and is only a snapshot at the
+    /// time of the query.
+    pub async fn status(&self) -> Result<JobCounts, Report<RunnerError>> {
+        let keys = self.keys.clone();
+        run_query(&self.pool, move |conn| background_job::counts(conn, &keys))
             .await
-            .change_context(RunnerError::InspectConsumer)
+            .map(JobCounts::from)
+            .map_err(|error| error.change_context(RunnerError::Inspect))
     }
 
-    /// Waits until no selected jobs remain, then gracefully stops all workers.
+    /// Waits until no job is pending, scheduled, or running, then gracefully stops all workers.
     ///
-    /// Both pending and delivered-but-unacknowledged jobs must reach zero.
-    /// This is intended for tests without concurrent publishers; a producer
-    /// can otherwise publish immediately after the final status check.
+    /// This is intended for tests without concurrent publishers. A producer can otherwise enqueue
+    /// right after the final status check.
     pub async fn wait_until_empty(self) -> Result<(), Report<RunnerError>> {
         let mut interval = tokio::time::interval(STATUS_INTERVAL);
 
         loop {
             interval.tick().await;
-            let status = match self.status().await {
-                Ok(status) => status,
+            match self.status().await {
+                Ok(status) if status.is_empty() => return self.shutdown().await,
+                Ok(_) => {}
                 Err(error) => {
                     _ = self.shutdown().await;
                     return Err(error);
                 }
-            };
-
-            if status.is_empty() {
-                return self.shutdown().await;
             }
         }
     }
 
-    /// Stops accepting new jobs and waits for active jobs to complete.
+    /// Stops claiming new jobs and waits for active jobs to finish.
     ///
-    /// Every worker is joined even if another worker failed. The first worker
-    /// or join failure is returned.
+    /// Every worker is joined even if another worker panicked. The first join failure is returned.
     pub async fn shutdown(self) -> Result<(), Report<RunnerError>> {
         self.shutdown.initiate();
 
         let mut failure = None;
         for handle in self.handles {
-            let error = match handle.await {
-                Ok(Ok(())) => continue,
-                Ok(Err(error)) => error.change_context(RunnerError::RunWorker),
-                Err(error) => Report::new(RunnerError::JoinWorker).attach(error.to_string()),
-            };
-
-            failure.get_or_insert(error);
+            if let Err(error) = handle.await {
+                failure
+                    .get_or_insert(Report::new(RunnerError::JoinWorker).attach(error.to_string()));
+            }
         }
 
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -269,28 +268,12 @@ fn worker_count(workers: usize) -> usize {
     workers
 }
 
+/// Failure while monitoring or stopping a runner.
 #[derive(Debug, Error)]
-/// Failure while creating, monitoring, running, or stopping a runner.
 pub enum RunnerError {
-    /// The configured JetStream stream could not be opened or created.
-    #[error("failed to create the background job stream")]
-    CreateStream,
-
-    /// The durable pull consumer could not be created or updated.
-    #[error("failed to create the background job consumer")]
-    CreateConsumer,
-
-    /// A worker could not subscribe to the durable consumer.
-    #[error("failed to create a background worker")]
-    CreateWorker,
-
-    /// JetStream consumer status could not be retrieved.
-    #[error("failed to inspect the background job consumer")]
-    InspectConsumer,
-
-    /// A worker returned an execution or JetStream error.
-    #[error("background worker failed")]
-    RunWorker,
+    /// Job counts could not be read from the database.
+    #[error("failed to inspect the background job table")]
+    Inspect,
 
     /// A spawned worker task panicked or was cancelled.
     #[error("failed to join a background worker")]
@@ -305,5 +288,20 @@ mod tests {
     #[should_panic(expected = "at least one background worker is required")]
     fn rejects_empty_worker_pool() {
         _ = worker_count(0);
+    }
+
+    #[test]
+    fn scheduled_jobs_keep_a_runner_busy_but_failed_jobs_do_not() {
+        let scheduled = JobCounts {
+            scheduled: 1,
+            ..JobCounts::default()
+        };
+        let failed = JobCounts {
+            failed: 1,
+            ..JobCounts::default()
+        };
+
+        assert!(!scheduled.is_empty());
+        assert!(failed.is_empty());
     }
 }

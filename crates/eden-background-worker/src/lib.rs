@@ -1,7 +1,10 @@
-//! This crate runs background jobs over NATS JetStream with at-least-once delivery. Each job has a
-//! `TYPE` and belongs to a `QUEUE`, which defaults to `default`. Jobs are published to the NATS
-//! subject `eden.jobs.<queue>.<type>`. Queue names let you split workloads or run focused tests
-//! without unrelated jobs getting picked up.
+//! This crate runs background jobs from a PostgreSQL table with at-least-once delivery. Each job
+//! has a `TYPE` and belongs to a `QUEUE`, which defaults to `default`. Queue names let you split
+//! workloads or run focused tests without unrelated jobs getting picked up.
+//!
+//! The job table is `background_jobs`, created by the migrations in `migrations/`. Because jobs
+//! live in the same database as the rest of Eden's data, a job can be committed in the same
+//! transaction as the change that needs it.
 //!
 //! To define a job, implement `BackgroundJob` on a serializable type:
 //!
@@ -32,49 +35,64 @@
 //! # }
 //! ```
 //!
-//! ## Enqueueing jobs
+//! Queue and job type names are 1 to 64 bytes of lowercase ASCII letters, digits, and
+//! underscores. Registering or enqueueing a job with any other name panics.
 //!
-//! `JobQueue` is a lightweight publishing handle around a JetStream context. Every queue shares the
-//! same stream and routes messages by subject (`eden.jobs.<queue>.<type>`). Both the queue and type
-//! names must be single, non-empty NATS subject tokens: dots, `*`, `>`, and whitespace are rejected
-//! because they change or broaden subject routing.
+//! ## Enqueueing Jobs
 //!
-//! `JobQueue::enqueue` always publishes a new message. `JobQueue::enqueue_once` attaches a
-//! caller-provided operation ID (namespaced by queue and job type) so JetStream deduplicates
-//! repeated publishes within the stream's configured duplicate window. A successful publish
-//! acknowledgement only means JetStream stored the job. A worker may not have run it yet.
+//! `enqueue` and `Enqueue` insert a job through a Diesel `PgConnection`. Pass the connection of an
+//! open transaction to make the job part of it. If the transaction rolls back, the job is never
+//! stored, and a committed job cannot be lost if the process dies right after the commit.
 //!
 //! ```rust,no_run
-//! # use async_nats::jetstream;
-//! # use eden_background_worker::{BackgroundJob, JobQueue};
+//! # use diesel::{Connection, PgConnection};
+//! # use eden_background_worker::{BackgroundJob, Enqueue, enqueue};
 //! # use erased_report::ErasedReport;
 //! # use serde::{Deserialize, Serialize};
+//! # use std::time::Duration;
 //! # #[derive(Deserialize, Serialize)] struct SendEmail;
 //! # impl BackgroundJob for SendEmail {
 //! #     const TYPE: &str = "send_email";
-//! #     const QUEUE: &str = "email";
 //! #     type Context = ();
 //! #     async fn run(&self, _: ()) -> Result<(), ErasedReport> { Ok(()) }
 //! # }
-//! # async fn example(jetstream: jetstream::Context) -> Result<(), Box<dyn std::error::Error>> {
-//! let queue = JobQueue::new(jetstream);
-//! queue.enqueue(&SendEmail).await?;
-//! queue.enqueue_once("welcome:user-42", &SendEmail).await?;
+//! # fn example(conn: &mut PgConnection) -> Result<(), Box<dyn std::error::Error>> {
+//! conn.transaction::<_, Box<dyn std::error::Error>, _>(|conn| {
+//!     // Write the rows that need the email here.
+//!     enqueue(conn, &SendEmail)?;
+//!     Ok(())
+//! })?;
+//!
+//! // Skipped when a welcome job for this user is still in the table, and run in an hour.
+//! Enqueue::new(&SendEmail)
+//!     .operation_id("welcome:user-42")
+//!     .delay(Duration::from_secs(3600))
+//!     .execute(conn)?;
 //! # Ok(()) }
 //! ```
 //!
-//! ## Running workers
+//! An operation ID makes a retried request enqueue its job once. The ID is scoped to the queue and
+//! job type, and it only deduplicates while the job still exists in the table. A job is deleted
+//! after it succeeds, so enqueueing the same ID again afterwards creates a new job. A job that
+//! failed for good stays in the table and keeps its ID reserved.
 //!
-//! `Runner` is the standard entry point for a worker service. On startup, it creates or opens the
-//! stream (default `EDEN_JOBS`), sets up a durable pull consumer (default `eden-workers`), and spawns
-//! your worker tasks (default `1`).
+//! A job is claimable when its delay has passed on the database's clock. All scheduling uses
+//! database time, so clock drift between workers does not matter.
 //!
-//! By default, a runner consumes every queue under `eden.jobs.>`. Call
-//! `.queues(["email", "notifications"])` to restrict it to specific queues. All workers in a runner
-//! share the same durable consumer, so JetStream distributes jobs across them.
+//! ## Running Workers
+//!
+//! `Runner` is the standard entry point for a worker service. It takes a Diesel `r2d2` connection
+//! pool and spawns your worker tasks (default `1`). Size the pool for at least one connection per
+//! worker.
+//!
+//! By default, a runner consumes every registered job type. Call `.queues(["email",
+//! "notifications"])` to restrict it to specific queues. A runner only claims job types it has
+//! registered. Jobs of other types stay in the table until a runner that registered them claims
+//! them, so a worker running older code does not discard jobs added in a newer release.
 //!
 //! ```rust,no_run
-//! # use async_nats::jetstream;
+//! # use diesel::PgConnection;
+//! # use diesel::r2d2::{ConnectionManager, Pool};
 //! # use eden_background_worker::{BackgroundJob, Runner};
 //! # use erased_report::ErasedReport;
 //! # use serde::{Deserialize, Serialize};
@@ -86,12 +104,14 @@
 //! #     type Context = AppContext;
 //! #     async fn run(&self, _: AppContext) -> Result<(), ErasedReport> { Ok(()) }
 //! # }
-//! # async fn example(context: AppContext, jetstream: jetstream::Context) -> Result<(), Box<dyn std::error::Error>> {
-//! let handle = Runner::new(context, jetstream)
+//! # async fn example(context: AppContext) -> Result<(), Box<dyn std::error::Error>> {
+//! let manager = ConnectionManager::<PgConnection>::new("postgres://eden:eden@localhost/eden");
+//! let pool = Pool::builder().max_size(4).build(manager)?;
+//!
+//! let handle = Runner::new(context, pool)
 //!     .register::<SendEmail>()
 //!     .workers(4)
-//!     .start()
-//!     .await?;
+//!     .start();
 //!
 //! // After the application receives its shutdown signal:
 //! handle.shutdown().await?;
@@ -99,36 +119,43 @@
 //! ```
 //!
 //! Hold on to the `RunHandle` returned by `start`. Dropping it detaches the worker tasks instead of
-//! stopping them. Call `handle.shutdown().await` to stop intake, wait for active jobs to finish, and
-//! join all worker tasks.
+//! stopping them. Call `handle.shutdown().await` to stop claiming jobs, wait for active jobs to
+//! finish, and join all worker tasks.
 //!
-//! ## Worker behavior and idempotency
+//! Workers poll the table. An idle worker checks again after the poll interval (default one
+//! second, set with `Runner::poll_interval`), and a worker that just finished a job checks again
+//! immediately.
 //!
-//! Each `JobWorker` pulls one job at a time from its consumer and looks up the `<queue>.<type>`
-//! subject in its `JobRegistry`:
+//! ## Worker Behavior and Idempotency
 //!
-//! - Successful jobs are acknowledged.
-//! - Failed jobs are negatively acknowledged with their configured retry delay until they exhaust
-//!   retries, at which point they are terminated.
-//! - Invalid payloads and unregistered job types are terminated immediately, because retrying them
-//!   cannot make them valid.
+//! Each worker claims one due job at a time, highest `PRIORITY` first and then the oldest. The
+//! claim adds one to the job's attempt count and gives the worker a lease on the job. The lease
+//! lasts as long as the longest timeout among the runner's job types plus 30 seconds. Then the
+//! worker runs the job with panic isolation and the job's own timeout and records the result:
 //!
-//! Every attempt runs with panic isolation and the job's configured timeout. While a job is running,
-//! the worker sends periodic progress acknowledgements so JetStream does not redeliver slow work just
-//! because the normal acknowledgement deadline elapsed. When `ShutdownSignal` fires, the worker stops
-//! pulling new jobs and lets any in-flight attempt finish its normal acknowledgement path.
+//! - A successful job is deleted.
+//! - A failed job is scheduled for another attempt after `RETRY_DELAY`, which doubles with every
+//!   failure up to one hour, until it exhausts `MAX_RETRIES`. After that it is marked `failed` and
+//!   stays in the table with the error of its last attempt in `last_error`.
+//! - A job with a payload that no longer deserializes is marked `failed` immediately, because
+//!   retrying cannot make it valid.
 //!
-//! Because delivery is at least once, a worker can finish external work and crash before
-//! acknowledging the message, and JetStream then delivers the job again. Write your jobs to be
-//! idempotent, for example by enforcing an operation ID or state transition inside the same
-//! PostgreSQL transaction as their database changes.
+//! If a worker dies while it holds a job, nobody records a result. When the lease expires, another
+//! worker claims the job again, and the attempt that died still counts toward `MAX_RETRIES`. A
+//! worker that outlives its lease cannot overwrite the newer attempt, because results are only
+//! recorded while the attempt count is unchanged. Its result is dropped with a warning.
 //!
-//! ## Testing one queue
+//! Because delivery is at least once, a worker can finish external work and lose its lease before
+//! it records success, and the job then runs again. Write your jobs to be idempotent, for example
+//! by enforcing an operation ID or state transition inside the same PostgreSQL transaction as
+//! their database changes.
+//!
+//! ## Testing One Queue
 //!
 //! For tests, give test jobs a dedicated queue name, enqueue all required jobs first, and select
-//! that queue with `Runner::queues`. Jobs on other queues stay pending and will not interfere.
+//! that queue with `Runner::queues`. Jobs on other queues stay in the table and will not interfere.
 //! `Runner::run_until_empty` starts the workers, processes the selected queues, and shuts down as
-//! soon as the consumer reports zero pending and zero unacknowledged jobs:
+//! soon as no job in them is pending, scheduled, or running:
 //!
 //! ```rust,no_run
 //! # use eden_background_worker::Runner;
@@ -137,51 +164,24 @@
 //! # Ok(()) }
 //! ```
 //!
+//! A job waiting out its retry delay is scheduled, so `run_until_empty` waits for it. Use a short
+//! `RETRY_DELAY` in tests that exercise retries. Jobs that failed for good don't keep it waiting,
+//! and a job delayed by an hour makes it wait for an hour, so test delayed jobs with `start` and
+//! `RunHandle::status` instead.
+//!
 //! Enqueue everything before calling `run_until_empty`, because a concurrent publisher can add a
-//! new job right after the final empty check. If you need to inspect queue state directly,
-//! `RunHandle::status` returns a server-side snapshot for the runner's selected queues with
-//! `pending`, `in_flight`, `remaining()`, and `is_empty()`.
+//! new job right after the final empty check. `RunHandle::status` returns a snapshot of
+//! `JobCounts` for the runner's job types.
 //!
-//! Use unique stream and durable consumer names in parallel tests so they do not share state.
-//! JetStream work-queue streams reject overlapping consumer filters, so do not attach an
-//! all-queues consumer and a queue-specific consumer to the same stream.
-//!
-//! ## Low-level setup
-//!
-//! `Runner` handles stream and consumer setup for normal services. If you already manage your own
-//! compatible JetStream pull consumer, you can wire up `stream_config`, `JobRegistry`, and
-//! `JobWorker` directly:
-//!
-//! ```rust,no_run
-//! use async_nats::jetstream;
-//! use eden_background_worker::{JobRegistry, stream_config};
-//! # use eden_background_worker::BackgroundJob;
-//! # use erased_report::ErasedReport;
-//! # use serde::{Deserialize, Serialize};
-//! # #[derive(Deserialize, Serialize)] struct SendEmail;
-//! # #[derive(Clone)]
-//! # struct AppContext;
-//! # impl BackgroundJob for SendEmail {
-//! #     const TYPE: &str = "send_email";
-//! #     const QUEUE: &str = "email";
-//! #     type Context = AppContext;
-//! #     async fn run(&self, _: AppContext) -> Result<(), ErasedReport> { Ok(()) }
-//! # }
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let client = async_nats::connect("nats://localhost:4222").await?;
-//! let jetstream = jetstream::new(client);
-//! let stream = jetstream.create_stream(stream_config("EDEN_JOBS")).await?;
-//! let registry = JobRegistry::new().register::<SendEmail>();
-//! # let _ = (stream, registry);
-//! # Ok(()) }
-//! ```
+//! Tests with `eden-test-harness` get a separate database schema each, so they do not share rows.
 
-mod queue;
+mod db;
+mod enqueue;
 mod runner;
 mod worker;
 
 pub mod job;
+pub use self::db::PgPool;
+pub use self::enqueue::{Enqueue, EnqueueJobError, enqueue};
 pub use self::job::{BackgroundJob, JobRegistry};
-pub use self::queue::{EnqueueJobError, JobQueue, stream_config};
-pub use self::runner::Runner;
-pub use self::worker::{JobQueueStatus, JobWorker};
+pub use self::runner::{JobCounts, RunHandle, Runner, RunnerError};

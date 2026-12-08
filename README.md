@@ -70,10 +70,11 @@ Discord guild and its Minecraft server.
 Unlike previous versions of Eden, v3 targets ONLY one Discord guild and does not tie any naming
 back to Dystopia. The community can customize their name to their liking.
 
-### Utilizing NATS
+### Background Jobs
 
-Eden v3 replaces the custom database-backed job schedulers with NATS. This allows for durable event
-persistence and fault tolerance.
+Eden v3 stores background jobs in PostgreSQL. A job is enqueued in the same transaction as the change
+that needs it, so it is committed or rolled back together with that change. Workers lease a job while
+they run it, so a job abandoned by a crashed worker is recovered after its lease expires.
 
 ### API Authorization
 
@@ -89,8 +90,8 @@ entire guild and repair missed events instead of relying only on the initial gat
 
 ### Reliable Side Effects
 
-API retries and redelivered NATS events must not duplicate state changes. Consumers must persist a
-stable operation identifier, make database mutations atomic, and acknowledge an event only after its
+API retries and retried background jobs must not duplicate state changes. Consumers must persist a
+stable operation identifier, make database mutations atomic, and finish a job only after its
 required effects are complete. Interrupted work must remain recoverable, including account-link
 expiration and Discord notifications that fail after a database write.
 

@@ -1,347 +1,227 @@
-//! Pull-consumer configuration and background-job execution.
+//! Background-job execution.
 //!
-//! A [`JobWorker`] receives one message at a time from a shared durable
-//! consumer, resolves it through [`JobRegistry`], executes it with timeout and
-//! panic isolation, then explicitly acknowledges the outcome to JetStream.
+//! A [`JobWorker`] claims one due job at a time from PostgreSQL, resolves it through
+//! [`JobRegistry`], executes it with timeout and panic isolation, then records the outcome.
 
-use async_nats::jetstream::{
-    AckKind, Message,
-    consumer::{
-        AckPolicy, PullConsumer,
-        pull::{Config, Stream},
-    },
-};
+use eden_database::background_job::{self, BackgroundJob as JobRow};
 use eden_signals::ShutdownSignal;
 use erased_report::ErasedReport;
-use error_stack::{Report, ResultExt};
-use futures_util::{FutureExt, StreamExt};
-use std::{collections::BTreeSet, panic::AssertUnwindSafe, time::Duration};
+use error_stack::Report;
+use futures_util::FutureExt;
+use std::{panic::AssertUnwindSafe, time::Duration};
 use thiserror::Error;
-use tokio::time::{MissedTickBehavior, interval, timeout};
+use tokio::time::timeout;
 use tracing::{Instrument, debug, error, info_span, warn};
 
 use crate::{
-    JobRegistry,
-    job::{JobDescriptor, JobFuture},
-    queue::{JOB_SUBJECT_PREFIX, JOBS_SUBJECT, queue_subject},
+    JobRegistry, PgPool,
+    db::{DatabaseError, run_query},
+    job::{JobDescriptor, job_key, retries_exhausted, retry_delay},
 };
 
-/// Builds a durable pull consumer that receives every Eden job queue.
-///
-/// The consumer uses explicit acknowledgements. Do not combine this
-/// all-queues filter with queue-specific consumers on the same work-queue
-/// stream because their filters overlap.
-#[must_use]
-pub fn consumer_config(durable_name: impl Into<String>) -> Config {
-    Config {
-        durable_name: Some(durable_name.into()),
-        ack_policy: AckPolicy::Explicit,
-        filter_subject: JOBS_SUBJECT.into(),
-        ..Default::default()
-    }
-}
+/// Added to the longest job timeout to get the length of a lease, so a job that runs to its
+/// timeout can still record its result before another worker reclaims it.
+pub(crate) const LEASE_GRACE: Duration = Duration::from_secs(30);
 
-/// Configures a durable consumer that only receives jobs from `queues`.
-///
-/// Queue names are deduplicated and sorted to produce deterministic
-/// configuration. One queue uses JetStream's singular filter field; multiple
-/// queues use its multi-filter field.
-///
-/// Filters belonging to different consumers on one work-queue stream must not
-/// overlap.
-///
-/// # Panics
-///
-/// Panics if no queues are provided or a queue is not a single valid NATS
-/// subject token.
-#[must_use]
-pub fn consumer_config_for<I, S>(durable_name: impl Into<String>, queues: I) -> Config
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let subjects = queues
-        .into_iter()
-        .map(|queue| queue_subject(queue.as_ref()))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+/// Longest `last_error` stored for a failed attempt, in bytes.
+const MAX_ERROR_LEN: usize = 4096;
 
-    assert!(!subjects.is_empty(), "at least one job queue is required");
-
-    let mut config = Config {
-        durable_name: Some(durable_name.into()),
-        ack_policy: AckPolicy::Explicit,
-        ..Default::default()
-    };
-
-    if subjects.len() == 1 {
-        config.filter_subject = subjects[0].clone();
-    } else {
-        config.filter_subjects = subjects;
-    }
-
-    config
-}
-
-/// Executes registered jobs from one JetStream pull consumer.
+/// Executes registered jobs claimed from the job table.
 ///
-/// A worker handles jobs sequentially. Create multiple workers with clones of
-/// the same durable consumer to add concurrency; JetStream distributes
-/// deliveries between them.
+/// A worker handles jobs sequentially. Run several workers to add concurrency.
 ///
-/// Shutdown stops message intake, but a job already being handled runs through
-/// its normal acknowledgement path before the worker exits.
-#[must_use = "workers do not process jobs until they are run"]
-pub struct JobWorker<C> {
+/// Shutdown stops the worker from claiming new jobs, but a job already being run finishes and
+/// records its result first.
+pub(crate) struct JobWorker<C> {
     context: C,
-    consumer: PullConsumer,
-    messages: Stream,
+    keys: Vec<String>,
+    lease: Duration,
+    poll_interval: Duration,
+    pool: PgPool,
     registry: JobRegistry<C>,
     shutdown: ShutdownSignal,
 }
 
-/// Current server-side delivery counts for a job consumer.
-///
-/// Counts cover the subjects selected by that consumer, which may represent
-/// one, several, or every logical job queue.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct JobQueueStatus {
-    /// Jobs that have not yet been delivered to a worker.
-    pub pending: u64,
-
-    /// Jobs delivered to workers but not yet acknowledged.
-    pub in_flight: usize,
-}
-
-impl JobQueueStatus {
-    /// Returns the number of pending and in-flight jobs.
-    #[must_use]
-    pub fn remaining(self) -> u64 {
-        self.pending
-            .saturating_add(u64::try_from(self.in_flight).unwrap_or(u64::MAX))
-    }
-
-    /// Returns whether there are no pending or unacknowledged jobs.
-    #[must_use]
-    pub fn is_empty(self) -> bool {
-        self.remaining() == 0
-    }
-}
-
-/// Reads the current delivery counts for the queues selected by `consumer`.
-///
-/// This performs a server request and returns a snapshot. A concurrent
-/// publisher or worker can change the counts immediately afterward.
-pub async fn job_queue_status(
-    consumer: &PullConsumer,
-) -> Result<JobQueueStatus, Report<WorkerError>> {
-    let info = consumer
-        .get_info()
-        .await
-        .map_err(|error| Report::new(WorkerError::InspectConsumer).attach(error.to_string()))?;
-
-    Ok(JobQueueStatus {
-        pending: info.num_pending,
-        in_flight: info.num_ack_pending,
-    })
+/// What to record in the database after an attempt.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Complete,
+    Retry { delay: Duration, error: String },
+    Fail { error: String },
 }
 
 impl<C> JobWorker<C>
 where
     C: Clone + Send + Sync + 'static,
 {
-    /// Creates a worker and opens its pull-message stream.
-    ///
-    /// The registry must contain every job type matched by the consumer. An
-    /// unregistered or malformed message is terminated rather than retried.
-    pub async fn new(
+    pub(crate) fn new(
         context: C,
-        consumer: PullConsumer,
+        pool: PgPool,
         registry: JobRegistry<C>,
+        keys: Vec<String>,
+        poll_interval: Duration,
         shutdown: ShutdownSignal,
-    ) -> Result<Self, Report<WorkerError>> {
-        let messages = consumer
-            .messages()
-            .await
-            .change_context(WorkerError::Subscribe)?;
+    ) -> Self {
+        let lease = registry.max_timeout(&keys) + LEASE_GRACE;
 
-        Ok(Self {
+        Self {
             context,
-            consumer,
-            messages,
+            keys,
+            lease,
+            poll_interval,
+            pool,
             registry,
             shutdown,
-        })
-    }
-
-    /// Processes jobs until shutdown or a JetStream failure.
-    pub async fn run(mut self) -> Result<(), Report<WorkerError>> {
-        while let Some(message) = self.next_message().await? {
-            self.handle(message).await?;
         }
-
-        Ok(())
     }
 
-    /// Processes jobs until the consumer's selected queues are empty.
+    /// Processes jobs until shutdown.
     ///
-    /// This is intended for tests after all jobs for the scenario have been
-    /// enqueued. Concurrent publishers can add a job immediately after the
-    /// final status check.
-    pub async fn run_until_empty(mut self) -> Result<(), Report<WorkerError>> {
-        while !job_queue_status(&self.consumer).await?.is_empty() {
-            let Some(message) = self.next_message().await? else {
-                return Ok(());
-            };
-
-            self.handle(message).await?;
-        }
-
-        Ok(())
-    }
-
-    async fn next_message(&mut self) -> Result<Option<Message>, Report<WorkerError>> {
-        let message = tokio::select! {
-            message = self.messages.next() => message,
-            _ = self.shutdown.wait() => {
-                debug!("background worker received shutdown signal");
-                return Ok(None);
+    /// A database failure does not stop the worker. It waits for the next poll and tries again.
+    pub(crate) async fn run(self) {
+        while !self.shutdown.is_initiated() {
+            match self.claim().await {
+                Ok(Some(job)) => self.handle(job).await,
+                Ok(None) => self.wait_for_next_poll().await,
+                Err(error) => {
+                    warn!(?error, "failed to claim a background job");
+                    self.wait_for_next_poll().await;
+                }
             }
-        };
-
-        let Some(message) = message else {
-            return Err(Report::new(WorkerError::StreamEnded));
-        };
-
-        message.change_context(WorkerError::Receive).map(Some)
+        }
     }
 
-    async fn handle(&self, message: Message) -> Result<(), Report<WorkerError>> {
-        let subject = message.subject.as_str();
-        let Some(job_key) = subject.strip_prefix(JOB_SUBJECT_PREFIX) else {
-            warn!(%subject, "terminating message outside the Eden jobs subject");
-            return acknowledge(&message, AckKind::Term).await;
-        };
+    async fn claim(&self) -> Result<Option<JobRow>, Report<DatabaseError>> {
+        let keys = self.keys.clone();
+        let lease = self.lease;
+        run_query(&self.pool, move |conn| {
+            background_job::claim_next(conn, &keys, lease)
+        })
+        .await
+    }
 
-        let Some(descriptor) = self.registry.get(job_key) else {
-            warn!(%job_key, "terminating unregistered background job");
-            return acknowledge(&message, AckKind::Term).await;
-        };
+    async fn wait_for_next_poll(&self) {
+        tokio::select! {
+            () = tokio::time::sleep(self.poll_interval) => {}
+            () = self.shutdown.wait() => {}
+        }
+    }
 
-        let (queue, job_type) = job_key.split_once('.').expect(
-            "registered job keys contain a validated queue and type separated by one period",
+    async fn handle(&self, job: JobRow) {
+        let span = info_span!(
+            "job.run",
+            job.id = %job.id,
+            job.queue = %job.queue,
+            job.type = %job.job_type,
+            job.attempts = job.attempts,
         );
 
-        let delivery = message
-            .info()
-            .map_err(|error| Report::new(WorkerError::Inspect).attach(error.to_string()))?
-            .delivered;
-        let span = info_span!("job.run", %queue, %job_type, delivery);
-
-        self.handle_registered(message, descriptor, delivery)
-            .instrument(span)
-            .await
+        async {
+            let outcome = self.run_job(&job).await;
+            self.record(&job, outcome).await;
+        }
+        .instrument(span)
+        .await;
     }
 
-    async fn handle_registered(
-        &self,
-        message: Message,
-        descriptor: &JobDescriptor<C>,
-        delivery: i64,
-    ) -> Result<(), Report<WorkerError>> {
-        let future = match descriptor.decode(self.context.clone(), message.payload.clone()) {
+    async fn run_job(&self, job: &JobRow) -> Outcome {
+        let key = job_key(&job.queue, &job.job_type);
+        let Some(descriptor) = self.registry.get(&key) else {
+            error!("failing background job of an unregistered type");
+            return Outcome::Fail {
+                error: format!("job type {key:?} is not registered"),
+            };
+        };
+
+        // Every claim counts as an attempt, so a job that keeps crashing its worker runs out of
+        // retries even though no attempt ever recorded a result.
+        if retries_exhausted(job.attempts.saturating_sub(1), descriptor.max_retries) {
+            error!("failing background job that exhausted its retries without a recorded result");
+            return Outcome::Fail {
+                error: "exceeded its retries after abandoned attempts".into(),
+            };
+        }
+
+        let future = match descriptor.decode(self.context.clone(), job.payload.clone()) {
             Ok(future) => future,
             Err(error) => {
-                warn!(?error, "terminating background job with invalid payload");
-                return acknowledge(&message, AckKind::Term).await;
+                warn!(?error, "failing background job with an invalid payload");
+                return Outcome::Fail {
+                    error: format!("invalid payload: {error}"),
+                };
             }
         };
 
-        match execute(&message, future, descriptor.timeout).await? {
+        match execute(future, descriptor.timeout).await {
             Ok(()) => {
                 debug!("background job completed");
-                acknowledge(&message, AckKind::Ack).await
+                Outcome::Complete
             }
-            Err(error) if retries_exhausted(delivery, descriptor.max_retries) => {
-                error!(?error, "background job exhausted its retries");
-                acknowledge(&message, AckKind::Term).await
+            Err(error) => failure_outcome(job.attempts, descriptor, &error),
+        }
+    }
+
+    async fn record(&self, job: &JobRow, outcome: Outcome) {
+        let (id, attempts) = (job.id, job.attempts);
+        let result = run_query(&self.pool, move |conn| match outcome {
+            Outcome::Complete => background_job::complete(conn, id, attempts),
+            Outcome::Retry { delay, error } => {
+                background_job::retry(conn, id, attempts, delay, &error)
             }
-            Err(error) => {
-                warn!(?error, "background job failed and will be retried");
-                acknowledge(&message, AckKind::Nak(Some(descriptor.retry_delay))).await
+            Outcome::Fail { error } => background_job::fail(conn, id, attempts, &error),
+        })
+        .await;
+
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                warn!("dropping the result of a background job that another worker claimed")
             }
+            // The lease expires and the job is attempted again. Delivery is at least once.
+            Err(error) => warn!(?error, "failed to record the result of a background job"),
+        }
+    }
+}
+
+fn failure_outcome<C>(
+    attempts: i32,
+    descriptor: &JobDescriptor<C>,
+    error: &ErasedReport,
+) -> Outcome {
+    let message = truncate(format!("{error:?}"), MAX_ERROR_LEN);
+
+    if retries_exhausted(attempts, descriptor.max_retries) {
+        error!(?error, "background job exhausted its retries");
+        Outcome::Fail { error: message }
+    } else {
+        warn!(?error, "background job failed and will be retried");
+        Outcome::Retry {
+            delay: retry_delay(descriptor.retry_delay, attempts),
+            error: message,
         }
     }
 }
 
 async fn execute(
-    message: &Message,
-    future: JobFuture,
+    future: crate::job::JobFuture,
     timeout_after: Duration,
-) -> Result<Result<(), ErasedReport>, Report<WorkerError>> {
-    const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
-
-    let mut future = Box::pin(timeout(
-        timeout_after,
-        AssertUnwindSafe(future).catch_unwind(),
-    ));
-
-    let mut progress = interval(PROGRESS_INTERVAL);
-    progress.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    progress.tick().await;
-
-    loop {
-        tokio::select! {
-            result = &mut future => {
-                return Ok(match result {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(payload)) => Err(panic_report(payload)),
-                    Err(_) => Err(ErasedReport::new_from(JobTimedOut)),
-                });
-            }
-            _ = progress.tick() => acknowledge(message, AckKind::Progress).await?,
-        };
+) -> Result<(), ErasedReport> {
+    match timeout(timeout_after, AssertUnwindSafe(future).catch_unwind()).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(payload)) => Err(panic_report(payload)),
+        Err(_) => Err(ErasedReport::new_from(JobTimedOut)),
     }
 }
 
-async fn acknowledge(message: &Message, kind: AckKind) -> Result<(), Report<WorkerError>> {
+fn truncate(mut message: String, max_len: usize) -> String {
+    if message.len() > max_len {
+        let end = (0..=max_len)
+            .rev()
+            .find(|&end| message.is_char_boundary(end))
+            .unwrap_or(0);
+        message.truncate(end);
+    }
     message
-        .double_ack_with(kind)
-        .await
-        .map_err(|error| Report::new(WorkerError::Acknowledge).attach(error.to_string()))
-}
-
-fn retries_exhausted(delivery: i64, max_retries: Option<u16>) -> bool {
-    max_retries.is_some_and(|max_retries| delivery > i64::from(max_retries))
-}
-
-#[derive(Debug, Error)]
-/// Infrastructure failure while receiving or acknowledging background jobs.
-pub enum WorkerError {
-    /// The worker could not open its pull-message stream.
-    #[error("failed to subscribe to background jobs")]
-    Subscribe,
-
-    /// The pull-message stream returned an error.
-    #[error("failed to receive a background job")]
-    Receive,
-
-    /// The pull-message stream ended unexpectedly.
-    #[error("background job stream ended")]
-    StreamEnded,
-
-    /// JetStream metadata for a delivered message was invalid.
-    #[error("failed to inspect background job metadata")]
-    Inspect,
-
-    /// Current consumer delivery counts could not be retrieved.
-    #[error("failed to inspect background job consumer")]
-    InspectConsumer,
-
-    /// JetStream did not confirm a message acknowledgement.
-    #[error("failed to acknowledge background job")]
-    Acknowledge,
 }
 
 #[derive(Debug, Error)]
@@ -367,60 +247,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn configures_durable_explicit_ack_consumer() {
-        let config = consumer_config("eden-workers");
-        assert_eq!(config.durable_name.as_deref(), Some("eden-workers"));
-        assert_eq!(config.ack_policy, AckPolicy::Explicit);
-        assert_eq!(config.filter_subject, JOBS_SUBJECT);
-    }
-
-    #[test]
-    fn configures_consumer_for_one_queue() {
-        let config = consumer_config_for("email-workers", ["email"]);
-
-        assert_eq!(config.filter_subject, "eden.jobs.email.>");
-        assert!(config.filter_subjects.is_empty());
-    }
-
-    #[test]
-    fn configures_consumer_for_selected_queues() {
-        let config = consumer_config_for("test-workers", ["slow", "fast", "fast"]);
-
-        assert!(config.filter_subject.is_empty());
-        assert_eq!(
-            config.filter_subjects,
-            ["eden.jobs.fast.>", "eden.jobs.slow.>"]
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "at least one job queue is required")]
-    fn rejects_empty_queue_selection() {
-        _ = consumer_config_for::<_, &str>("empty-workers", []);
-    }
-
-    #[test]
-    fn retries_include_the_first_delivery() {
-        assert!(!retries_exhausted(1, Some(1)));
-        assert!(retries_exhausted(2, Some(1)));
-        assert!(!retries_exhausted(i64::MAX, None));
-    }
-
-    #[test]
-    fn combines_pending_and_in_flight_jobs() {
-        let status = JobQueueStatus {
-            pending: 3,
-            in_flight: 2,
-        };
-
-        assert_eq!(status.remaining(), 5);
-        assert!(!status.is_empty());
-        assert!(
-            JobQueueStatus {
-                pending: 0,
-                in_flight: 0
-            }
-            .is_empty()
-        );
+    fn truncates_on_a_character_boundary() {
+        assert_eq!(truncate("abcdef".into(), 3), "abc");
+        assert_eq!(truncate("ab".into(), 3), "ab");
+        // "é" takes two bytes, so cutting at byte 2 would split it.
+        assert_eq!(truncate("aéb".into(), 2), "a");
     }
 }
