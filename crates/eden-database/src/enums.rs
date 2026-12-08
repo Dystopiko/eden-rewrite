@@ -47,8 +47,7 @@ pub enum McEdition {
 
 /// Lifecycle status of a stored background job.
 ///
-/// A job that is currently running is still [`Pending`](BackgroundJobStatus::Pending). Its lease
-/// (`background_jobs.locked_until`) tells whether a worker holds it.
+/// A job that is currently running is still [`Pending`](BackgroundJobStatus::Pending).
 #[derive(Clone, Copy, DbEnum, Debug, Default, Eq, PartialEq)]
 #[ExistingTypePath = "crate::schema::sql_types::BackgroundJobStatusEnum"]
 #[DbValueStyle = "snake_case"]
@@ -56,6 +55,9 @@ pub enum BackgroundJobStatus {
     /// The job is waiting for a worker, waiting for its `run_at`, or being run under a lease.
     #[default]
     Pending,
+
+    /// The job is successfully completed, and therefore marked as completed.
+    Completed,
 
     /// The job gave up after an error or exhausted its retries and is kept for inspection.
     Failed,

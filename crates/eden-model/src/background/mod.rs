@@ -1,260 +1,314 @@
-#![expect(
-    clippy::redundant_field_names,
-    reason = "QueryableByName emitted redundant field names"
-)]
+// #![expect(
+//     clippy::redundant_field_names,
+//     reason = "QueryableByName emitted redundant field names"
+// )]
 
-use std::time::Duration;
+// use bon::Builder;
+// use diesel::dsl::{count, now};
+// use diesel::prelude::*;
+// use diesel::sql_types::Timestamptz;
+// use diesel::{PgConnection, QueryResult};
+// use eden_database::enums::BackgroundJobStatus;
+// use eden_database::functions::interval_secs;
+// use eden_database::schema::background_jobs;
+// use std::time::Duration;
+// use uuid::Uuid;
 
-use bon::Builder;
-use diesel::prelude::*;
-use diesel::sql_types::{
-    Array, BigInt, Double, Int2, Int4, Jsonb, Nullable, Text, Uuid as SqlUuid,
-};
-use diesel::{PgConnection, QueryResult, sql_query};
-use eden_database::enums::BackgroundJobStatus;
-use eden_database::schema::background_jobs;
-use uuid::Uuid;
+// use crate::timestamp::Timestamp;
 
-use crate::timestamp::Timestamp;
+// /// A row of the `background_jobs` table.
+// #[derive(Clone, Debug, PartialEq, Queryable, QueryableByName, Selectable)]
+// #[diesel(table_name = background_jobs)]
+// #[diesel(check_for_backend(diesel::pg::Pg))]
+// pub struct BackgroundJob {
+//     pub id: Uuid,
+//     pub queue: String,
+//     pub job_type: String,
+//     pub payload: serde_json::Value,
 
-/// A row of the `background_jobs` table.
-#[derive(Clone, Debug, PartialEq, Queryable, QueryableByName, Selectable)]
-#[diesel(table_name = background_jobs)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct BackgroundJob {
-    pub id: Uuid,
-    pub queue: String,
-    pub job_type: String,
-    pub payload: serde_json::Value,
+//     /// Identifies the logical operation the job belongs to, as given to [`insert`].
+//     ///
+//     /// It is null for jobs enqueued without one.
+//     pub operation_id: Option<String>,
+//     pub status: BackgroundJobStatus,
+//     pub priority: i16,
 
-    /// Identifies the logical operation the job belongs to, as given to [`insert`].
-    ///
-    /// It is null for jobs enqueued without one.
-    pub operation_id: Option<String>,
-    pub status: BackgroundJobStatus,
-    pub priority: i16,
+//     /// Number of times a worker has claimed this job, including the current attempt.
+//     pub attempts: i32,
 
-    /// Number of times a worker has claimed this job, including the current attempt.
-    pub attempts: i32,
+//     /// Earliest time a worker may claim the job.
+//     pub run_at: Timestamp,
 
-    /// Earliest time a worker may claim the job.
-    pub run_at: Timestamp,
+//     /// End of the current worker's lease. It is null when no worker holds the job.
+//     pub locked_until: Option<Timestamp>,
 
-    /// End of the current worker's lease. It is null when no worker holds the job.
-    pub locked_until: Option<Timestamp>,
+//     /// Error of the most recent failed attempt.
+//     pub last_error: Option<String>,
 
-    /// Error of the most recent failed attempt.
-    pub last_error: Option<String>,
+//     pub created_at: Timestamp,
+//     pub updated_at: Option<Timestamp>,
+// }
 
-    pub created_at: Timestamp,
-    pub updated_at: Option<Timestamp>,
-}
+// impl BackgroundJob {
+//     /// Counts the jobs of the `"<queue>.<job_type>"` keys in `keys` by state.
+//     pub fn counts(conn: &mut PgConnection, keys: &[&str]) -> QueryResult<JobCounts> {
+//         let is_pending = background_jobs::status.eq(BackgroundJobStatus::Pending);
+//         let is_due = background_jobs::run_at.le(now);
+//         let is_scheduled = background_jobs::run_at.gt(now);
 
-/// A job to insert with [`insert`].
-#[derive(Builder, Clone, Debug)]
-pub struct NewBackgroundJob<'a> {
-    pub id: Uuid,
-    pub queue: &'a str,
-    pub job_type: &'a str,
-    pub payload: &'a serde_json::Value,
+//         // `aggregate_filter` only accepts a non-nullable boolean. A null comparison filters the
+//         // row out, which is what the `FILTER` clause does with it anyway.
+//         let is_unlocked = background_jobs::locked_until
+//             .is_null()
+//             .or(background_jobs::locked_until.le(now))
+//             .assume_not_null();
 
-    /// Identifies the logical operation behind this job, so a retry of that operation does not
-    /// enqueue the job again.
-    ///
-    /// Use a value that is stable across retries and unique to the operation, such as the ID of
-    /// the record the job acts on (`"challenge-42"`) or a client's `Idempotency-Key`. A random
-    /// value defeats the purpose, because each retry would generate a new one. Use `None` when
-    /// running the job twice is harmless.
-    ///
-    /// The value is limited to 255 bytes by the `operation_id` column. [`insert`] describes how
-    /// the ID deduplicates and where that stops.
-    pub operation_id: Option<&'a str>,
+//         let is_locked = background_jobs::locked_until.gt(now).assume_not_null();
+//         background_jobs::table
+//             .filter(job_key().eq_any(keys.iter().copied()))
+//             .select((
+//                 count(background_jobs::id)
+//                     .aggregate_filter(is_pending.clone().and(is_due).and(is_unlocked)),
+//                 count(background_jobs::id)
+//                     .aggregate_filter(is_pending.clone().and(is_scheduled).and(is_unlocked)),
+//                 count(background_jobs::id).aggregate_filter(is_pending.and(is_locked)),
+//                 count(background_jobs::id)
+//                     .aggregate_filter(background_jobs::status.eq(BackgroundJobStatus::Failed)),
+//             ))
+//             .get_result(conn)
+//     }
 
-    /// Jobs with a higher priority are claimed first.
-    pub priority: i16,
+//     /// Marks a job as failed so no worker claims it again.
+//     ///
+//     /// Returns `false` when the job was not updated, as described in [`complete`].
+//     pub fn fail(
+//         conn: &mut PgConnection,
+//         id: Uuid,
+//         attempts: i32,
+//         error: &str,
+//     ) -> QueryResult<bool> {
+//         let filter = background_jobs::id
+//             .eq(id)
+//             .and(background_jobs::attempts.eq(attempts));
 
-    /// How long after the database's current time the job becomes claimable.
-    pub delay: Duration,
-}
+//         diesel::update(background_jobs::table)
+//             .filter(filter)
+//             .set((
+//                 background_jobs::status.eq(BackgroundJobStatus::Failed),
+//                 background_jobs::locked_until.eq(None::<Timestamp>),
+//                 background_jobs::last_error.eq(error),
+//                 background_jobs::updated_at.eq(now),
+//             ))
+//             .execute(conn)
+//             .map(|rows| rows == 1)
+//     }
 
-/// Number of jobs in each state for a set of job types, as of one query.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, QueryableByName)]
-pub struct JobCounts {
-    /// Jobs a worker can claim now, including jobs whose lease expired.
-    #[diesel(sql_type = BigInt)]
-    pub pending: i64,
+//     /// Releases a failed attempt and schedules the next one `delay` from the database's current time.
+//     ///
+//     /// Returns `false` when the job was not updated, as described in [`complete`].
+//     pub fn retry(
+//         conn: &mut PgConnection,
+//         id: Uuid,
+//         attempts: i32,
+//         delay: Duration,
+//         error: &str,
+//     ) -> QueryResult<bool> {
+//         let computed_run_at = compute_run_at_from_now!(delay.as_secs_f64());
+//         let filter = background_jobs::id
+//             .eq(id)
+//             .and(background_jobs::attempts.eq(attempts));
 
-    /// Jobs waiting for their `run_at`, such as delayed jobs and jobs in retry backoff.
-    #[diesel(sql_type = BigInt)]
-    pub scheduled: i64,
+//         diesel::update(background_jobs::table)
+//             .filter(filter)
+//             .set((
+//                 background_jobs::run_at.eq(computed_run_at),
+//                 background_jobs::locked_until.eq(None::<Timestamp>),
+//                 background_jobs::last_error.eq(error),
+//                 background_jobs::updated_at.eq(now),
+//             ))
+//             .execute(conn)
+//             .map(|rows| rows == 1)
+//     }
 
-    /// Jobs held under an unexpired lease.
-    #[diesel(sql_type = BigInt)]
-    pub running: i64,
+//     /// Marks a job completed by status.
+//     ///
+//     /// Returns `false` when the job is already marked completed.
+//     pub fn complete(conn: &mut PgConnection, id: Uuid, attempts: i32) -> QueryResult<bool> {
+//         let condition = background_jobs::id
+//             .eq(id)
+//             .and(background_jobs::attempts.eq(attempts))
+//             .and(background_jobs::status.eq());
 
-    /// Jobs that gave up and stay in the table for inspection.
-    #[diesel(sql_type = BigInt)]
-    pub failed: i64,
-}
+//         diesel::update(background_jobs::table)
+//             .filter(condition)
+//             .set()
 
-#[derive(QueryableByName)]
-struct InsertedId {
-    #[diesel(sql_type = SqlUuid)]
-    id: Uuid,
-}
+//         // diesel::delete(background_jobs::table)
+//         //     .filter(condition)
+//         //     .execute(conn)
+//         //     .map(|rows| rows == 1)
+//     }
 
-/// Inserts a job and returns its ID.
-///
-/// Returns `None` without inserting when a job with the same queue, job type, and operation ID is
-/// still in the table, whatever its status. This is how a retried request avoids enqueueing its
-/// job twice: the first attempt inserts the job, and each repeat gets `None`. If the first
-/// attempt's transaction rolled back, its job never existed, so the retry inserts it.
-///
-/// The deduplication is a unique constraint on `(queue, job_type, operation_id)`, so it also holds
-/// between concurrent callers. It has these limits:
-///
-/// - Jobs without an operation ID never conflict, because null values are distinct in a unique
-///   constraint.
-/// - A job is deleted when it succeeds, so its operation ID can be used again afterwards. A failed
-///   job stays in the table and keeps its operation ID reserved.
-/// - The payload is not compared. A repeat with different data is dropped, and the stored job
-///   keeps its original payload.
-/// - It does not stop a job from running twice. Delivery is at least once, so jobs still have to
-///   be idempotent.
-///
-/// `None` carries no information about the existing job. Use [`find`] with the original ID if you
-/// need its state.
-pub fn insert(conn: &mut PgConnection, job: &NewBackgroundJob<'_>) -> QueryResult<Option<Uuid>> {
-    sql_query(
-        "INSERT INTO background_jobs (id, queue, job_type, payload, operation_id, priority, run_at)
-        VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7))
-        ON CONFLICT (queue, job_type, operation_id) DO NOTHING
-        RETURNING id",
-    )
-    .bind::<SqlUuid, _>(job.id)
-    .bind::<Text, _>(job.queue)
-    .bind::<Text, _>(job.job_type)
-    .bind::<Jsonb, _>(job.payload)
-    .bind::<Nullable<Text>, _>(job.operation_id)
-    .bind::<Int2, _>(job.priority)
-    .bind::<Double, _>(job.delay.as_secs_f64())
-    .get_result::<InsertedId>(conn)
-    .optional()
-    .map(|row| row.map(|row| row.id))
-}
+//     /// Claims the next due job whose `"<queue>.<job_type>"` key is in `keys`.
+//     ///
+//     /// The claim increments `attempts` and holds the job for `lease`. Jobs run in order of priority,
+//     /// then `run_at`. A job whose lease expired is claimable again, which is how jobs abandoned by a
+//     /// crashed worker get recovered. Rows locked by a concurrent claim are skipped, so two workers
+//     /// never receive the same job.
+//     pub fn claim_next(
+//         conn: &mut PgConnection,
+//         keys: &[&str],
+//         lease: Duration,
+//     ) -> QueryResult<Option<BackgroundJob>> {
+//         // The subquery is a scalar (`id = (SELECT ...)`) so that Postgres evaluates it once.
+//         // `FOR UPDATE SKIP LOCKED` makes concurrent claims pick different rows. It selects from
+//         // an alias because Diesel does not accept a subquery on the table being updated.
+//         let next_job = diesel::alias!(background_jobs as next_job);
+//         let next_id = next_job
+//             .select(next_job.field(background_jobs::id))
+//             .filter(
+//                 next_job
+//                     .field(background_jobs::status)
+//                     .eq(BackgroundJobStatus::Pending),
+//             )
+//             .filter(next_job.field(background_jobs::run_at).le(now))
+//             .filter(
+//                 next_job
+//                     .field(background_jobs::locked_until)
+//                     .is_null()
+//                     .or(next_job.field(background_jobs::locked_until).le(now)),
+//             )
+//             .filter(
+//                 next_job
+//                     .field(background_jobs::queue)
+//                     .concat(".")
+//                     .concat(next_job.field(background_jobs::job_type))
+//                     .eq_any(keys.iter().copied()),
+//             )
+//             .order((
+//                 next_job.field(background_jobs::priority).desc(),
+//                 next_job.field(background_jobs::run_at).asc(),
+//                 next_job.field(background_jobs::created_at).asc(),
+//             ))
+//             .limit(1)
+//             .for_update()
+//             .skip_locked()
+//             .single_value();
 
-/// Claims the next due job whose `"<queue>.<job_type>"` key is in `keys`.
-///
-/// The claim increments `attempts` and holds the job for `lease`. Jobs run in order of priority,
-/// then `run_at`. A job whose lease expired is claimable again, which is how jobs abandoned by a
-/// crashed worker get recovered. Rows locked by a concurrent claim are skipped, so two workers
-/// never receive the same job.
-pub fn claim_next(
-    conn: &mut PgConnection,
-    keys: &[String],
-    lease: Duration,
-) -> QueryResult<Option<BackgroundJob>> {
-    sql_query(
-        "UPDATE background_jobs AS job
-        SET attempts = job.attempts + 1,
-            locked_until = now() + make_interval(secs => $2),
-            updated_at = now()
-        WHERE job.id = (
-            SELECT id FROM background_jobs
-            WHERE status = 'pending'
-              AND run_at <= now()
-              AND (locked_until IS NULL OR locked_until <= now())
-              AND (queue || '.' || job_type) = ANY($1)
-            ORDER BY priority DESC, run_at, created_at
-            FOR UPDATE SKIP LOCKED
-            LIMIT 1
-        )
-        RETURNING job.*",
-    )
-    .bind::<Array<Text>, _>(keys)
-    .bind::<Double, _>(lease.as_secs_f64())
-    .get_result(conn)
-    .optional()
-}
+//         diesel::update(background_jobs::table)
+//             .filter(background_jobs::id.nullable().eq(next_id))
+//             .set((
+//                 background_jobs::attempts.eq(background_jobs::attempts + 1),
+//                 background_jobs::locked_until
+//                     .eq(compute_run_at_from_now!(lease.as_secs_f64()).nullable()),
+//                 background_jobs::updated_at.eq(now),
+//             ))
+//             .returning(BackgroundJob::as_returning())
+//             .get_result(conn)
+//             .optional()
+//     }
+// }
 
-/// Deletes a job that succeeded.
-///
-/// Returns `false` when the job was not deleted because another worker has claimed it since
-/// `attempts` was read, or it no longer exists.
-pub fn complete(conn: &mut PgConnection, id: Uuid, attempts: i32) -> QueryResult<bool> {
-    sql_query("DELETE FROM background_jobs WHERE id = $1 AND attempts = $2")
-        .bind::<SqlUuid, _>(id)
-        .bind::<Int4, _>(attempts)
-        .execute(conn)
-        .map(|rows| rows == 1)
-}
+// /// A job to insert with [`insert`].
+// #[derive(Builder, Clone, Debug)]
+// pub struct NewBackgroundJob<'a> {
+//     pub id: Uuid,
+//     pub queue: &'a str,
+//     pub job_type: &'a str,
+//     pub payload: &'a serde_json::Value,
 
-/// Releases a failed attempt and schedules the next one `delay` from the database's current time.
-///
-/// Returns `false` when the job was not updated, as described in [`complete`].
-pub fn retry(
-    conn: &mut PgConnection,
-    id: Uuid,
-    attempts: i32,
-    delay: Duration,
-    error: &str,
-) -> QueryResult<bool> {
-    sql_query(
-        "UPDATE background_jobs
-        SET run_at = now() + make_interval(secs => $3),
-            locked_until = NULL,
-            last_error = $4,
-            updated_at = now()
-        WHERE id = $1 AND attempts = $2",
-    )
-    .bind::<SqlUuid, _>(id)
-    .bind::<Int4, _>(attempts)
-    .bind::<Double, _>(delay.as_secs_f64())
-    .bind::<Text, _>(error)
-    .execute(conn)
-    .map(|rows| rows == 1)
-}
+//     /// It allows for identification of which logical operation was done for the job,
+//     /// so that a retry of the same operation will not enqueue the job again.
+//     ///
+//     /// Use a value that is stable if retries are expected to an operation, such as the ID of
+//     /// the record the job acts on (`"challenge-42"`) or a client's `Idempotency-Key`.
+//     ///
+//     /// Avoid using random values as each retry would generate a new one. Use `None` if running
+//     /// the job twice is harmless.
+//     ///
+//     /// The value is limited to 255 bytes by the `operation_id` column.
+//     pub operation_id: Option<&'a str>,
 
-/// Marks a job as failed so no worker claims it again.
-///
-/// Returns `false` when the job was not updated, as described in [`complete`].
-pub fn fail(conn: &mut PgConnection, id: Uuid, attempts: i32, error: &str) -> QueryResult<bool> {
-    sql_query(
-        "UPDATE background_jobs
-        SET status = 'failed',
-            locked_until = NULL,
-            last_error = $3,
-            updated_at = now()
-        WHERE id = $1 AND attempts = $2",
-    )
-    .bind::<SqlUuid, _>(id)
-    .bind::<Int4, _>(attempts)
-    .bind::<Text, _>(error)
-    .execute(conn)
-    .map(|rows| rows == 1)
-}
+//     /// Jobs with a higher priority are claimed first.
+//     pub priority: i16,
 
-/// Counts the jobs of the `"<queue>.<job_type>"` keys in `keys` by state.
-pub fn counts(conn: &mut PgConnection, keys: &[String]) -> QueryResult<JobCounts> {
-    sql_query(
-        "SELECT
-            count(*) FILTER (WHERE status = 'pending' AND run_at <= now()
-                AND (locked_until IS NULL OR locked_until <= now())) AS pending,
-            count(*) FILTER (WHERE status = 'pending' AND run_at > now()
-                AND (locked_until IS NULL OR locked_until <= now())) AS scheduled,
-            count(*) FILTER (WHERE status = 'pending' AND locked_until > now()) AS running,
-            count(*) FILTER (WHERE status = 'failed') AS failed
-        FROM background_jobs
-        WHERE (queue || '.' || job_type) = ANY($1)",
-    )
-    .bind::<Array<Text>, _>(keys)
-    .get_result(conn)
-}
+//     /// How long after the database's current time the job becomes claimable.
+//     pub delay: Duration,
+// }
 
-/// Finds a job by ID.
-pub fn find(conn: &mut PgConnection, id: Uuid) -> QueryResult<Option<BackgroundJob>> {
-    background_jobs::table.find(id).first(conn).optional()
-}
+// impl<'a> NewBackgroundJob<'a> {
+//     /// Inserts a job and returns its ID.
+//     ///
+//     /// Returns `None` without inserting if a job with the same queue, job type, and operation ID is
+//     /// still in the table, regardless of its status. This is how a retried request avoids enqueueing
+//     /// its job twice: the first attempt inserts the job, and each repeat gets `None`. If the first
+//     /// attempt's transaction rolled back, its job never existed, so the retry inserts it.
+//     ///
+//     /// The deduplication is a unique constraint on `(queue, job_type, operation_id)`, so it also holds
+//     /// between concurrent callers. It has these limits:
+//     ///
+//     /// - Jobs without an operation ID never conflict, because null values are distinct in a unique
+//     ///   constraint.
+//     /// - A job is deleted when it succeeds, so its operation ID can be used again afterwards. A failed
+//     ///   job stays in the table and keeps its operation ID reserved.
+//     /// - The payload is not compared. A repeat with different data is dropped, and the stored job
+//     ///   keeps its original payload.
+//     /// - It does not stop a job from running twice. Delivery is at least once, so jobs still have to
+//     ///   be idempotent.
+//     ///
+//     /// `None` carries no information about the existing job. Use [`BackgroundJob::find`] with the
+//     /// original ID if you need to get its state.
+//     pub fn execute(&self, conn: &mut PgConnection) -> QueryResult<Option<Uuid>> {
+//         let computed_run_at = compute_run_at_from_now!(self.delay.as_secs_f64());
+//         diesel::insert_into(background_jobs::table)
+//             .values((
+//                 background_jobs::id.eq(self.id),
+//                 background_jobs::queue.eq(self.queue),
+//                 background_jobs::job_type.eq(self.job_type),
+//                 background_jobs::payload.eq(self.payload),
+//                 background_jobs::operation_id.eq(self.operation_id),
+//                 background_jobs::priority.eq(self.priority),
+//                 background_jobs::run_at.eq(computed_run_at),
+//             ))
+//             .on_conflict((
+//                 background_jobs::queue,
+//                 background_jobs::job_type,
+//                 background_jobs::operation_id,
+//             ))
+//             .do_nothing()
+//             .returning(background_jobs::id)
+//             .get_result::<Uuid>(conn)
+//             .optional()
+//     }
+// }
 
-#[cfg(test)]
-mod tests;
+// /// Number of jobs in each state for a set of job types, as of one query.
+// #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Queryable)]
+// pub struct JobCounts {
+//     /// Jobs a worker can claim now, including jobs whose lease expired.
+//     pub pending: i64,
+
+//     /// Jobs waiting for their `run_at`, such as delayed jobs and jobs in retry backoff.
+//     pub scheduled: i64,
+
+//     /// Jobs held under an unexpired lease.
+//     pub running: i64,
+
+//     /// Jobs that gave up and stay in the table for inspection.
+//     pub failed: i64,
+// }
+
+// /// The `"<queue>.<job_type>"` key that registries and runners use to select job types.
+// #[diesel::dsl::auto_type]
+// fn job_key() -> _ {
+//     background_jobs::queue
+//         .concat(".")
+//         .concat(background_jobs::job_type)
+// }
+
+// macro_rules! compute_run_at_from_now {
+//     ($delay:expr) => {
+//         now.into_sql::<Timestamptz>() + interval_secs($delay)
+//     };
+// }
+// use compute_run_at_from_now;
