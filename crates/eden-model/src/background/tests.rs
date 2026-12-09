@@ -338,6 +338,68 @@ async fn test_fail_keeps_job_from_being_claimed() {
 }
 
 #[tokio::test]
+async fn test_retry_reschedules_running_job() {
+    let db = TestDatabase::new();
+    let mut conn = db.connect_async().await;
+    insert(&mut conn, "ping", 0, None).await;
+    let job = claim(&mut conn).await;
+
+    let rescheduled = BackgroundJob::retry(
+        &mut conn,
+        job.id,
+        job.attempts,
+        Duration::from_secs(3600),
+        "boom",
+    )
+    .await
+    .unwrap();
+
+    assert!(rescheduled);
+
+    let job = BackgroundJob::find(&mut conn, job.id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(job.status, BackgroundJobStatus::Scheduled);
+    assert_eq!(job.attempts, 1);
+    assert_eq!(job.expected_finish_time, None);
+    assert_eq!(job.last_error.as_deref(), Some("boom"));
+    assert!(job.run_at > from_now(TimeDelta::minutes(59)));
+
+    let next_job = BackgroundJob::claim_next(&mut conn, KEYS, TIMEOUT)
+        .await
+        .unwrap();
+
+    assert_eq!(next_job, None, "a job in backoff should not be claimable");
+}
+
+#[tokio::test]
+async fn test_retry_rejects_stale_attempt_of_reclaimed_job() {
+    let db = TestDatabase::new();
+    let mut conn = db.connect_async().await;
+    insert(&mut conn, "ping", 0, None).await;
+
+    let stale = claim(&mut conn).await;
+    set_deadline(&mut conn, stale.id, from_now(-TimeDelta::seconds(1))).await;
+    let current = claim(&mut conn).await;
+
+    let rescheduled =
+        BackgroundJob::retry(&mut conn, stale.id, stale.attempts, Duration::ZERO, "late")
+            .await
+            .unwrap();
+
+    assert!(!rescheduled);
+
+    let job = BackgroundJob::find(&mut conn, current.id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(job.status, BackgroundJobStatus::Running);
+}
+
+#[tokio::test]
 async fn test_fail_rejects_job_that_is_not_running() {
     let db = TestDatabase::new();
     let mut conn = db.connect_async().await;

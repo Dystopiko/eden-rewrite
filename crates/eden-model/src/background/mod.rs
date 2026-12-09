@@ -184,6 +184,40 @@ impl BackgroundJob {
             .map(|rows| rows == 1)
     }
 
+    /// Schedules a running job to be attempted again after `delay`.
+    ///
+    /// `attempts` must be the value [`BackgroundJob::claim_next`] returned with the job, for the
+    /// same reason as in [`BackgroundJob::complete`].
+    ///
+    /// Returns `false` if the job is not running, claimed again since `attempts`, or does not
+    /// exist.
+    pub async fn retry(
+        conn: &mut AsyncPgConnection,
+        id: Uuid,
+        attempts: i32,
+        delay: Duration,
+        error: &str,
+    ) -> QueryResult<bool> {
+        let run_at = compute_run_at_from_now!(delay.as_secs_f64());
+        let condition = background_jobs::status
+            .eq(BackgroundJobStatus::Running)
+            .and(background_jobs::id.eq(id))
+            .and(background_jobs::attempts.eq(attempts));
+
+        diesel::update(background_jobs::table)
+            .filter(condition)
+            .set((
+                background_jobs::status.eq(BackgroundJobStatus::Scheduled),
+                background_jobs::run_at.eq(run_at),
+                background_jobs::expected_finish_time.eq(None::<Timestamp>),
+                background_jobs::last_error.eq(error),
+                background_jobs::updated_at.eq(now),
+            ))
+            .execute(conn)
+            .await
+            .map(|rows| rows == 1)
+    }
+
     /// Marks a job as failed by status, so no worker can claim it again.
     ///
     /// `attempts` must be the value [`BackgroundJob::claim_next`] returned with the job, for the
@@ -257,6 +291,7 @@ impl BackgroundJob {
 /// [`insert`]: NewBackgroundJob::execute
 #[derive(Builder, Clone, Debug)]
 pub struct NewBackgroundJob<'a> {
+    #[builder(default = Uuid::new_v4())]
     pub id: Uuid,
     pub queue: &'a str,
     pub job_type: &'a str,

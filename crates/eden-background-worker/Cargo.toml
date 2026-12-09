@@ -5,11 +5,13 @@ edition = "2024"
 license = { workspace = true }
 
 [dependencies]
+eden-database = { path = "../eden-database" }
 eden-model = { path = "../eden-model" }
 eden-signals = { path = "../eden-signals" }
 erased-report = { path = "../erased-report" }
 
 diesel = { workspace = true }
+diesel-async = { workspace = true }
 error-stack = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }

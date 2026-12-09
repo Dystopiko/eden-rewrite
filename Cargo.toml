@@ -31,7 +31,7 @@ features = ["postgres", "chrono", "ipnet-address", "r2d2", "serde_json", "uuid"]
 
 [workspace.dependencies.diesel-async]
 version = "0.9.0"
-features = ["postgres"]
+features = ["deadpool", "postgres"]
 
 [workspace.dependencies.diesel_migrations]
 version = "=2.3.2"

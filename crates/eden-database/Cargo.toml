@@ -6,6 +6,7 @@ license = { workspace = true }
 
 [dependencies]
 diesel = { workspace = true }
+diesel-async = { workspace = true }
 diesel-derive-enum = { version = "2.1.0", features = ["postgres"] }
 
 [lints]
