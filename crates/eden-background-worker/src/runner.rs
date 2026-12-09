@@ -10,7 +10,7 @@ use error_stack::{Report, ResultExt};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::task::JoinHandle;
-use tracing::{Instrument, debug};
+use tracing::{Instrument, debug, info_span};
 
 use crate::{BackgroundJob, JobRegistry, worker::JobWorker};
 
@@ -141,7 +141,7 @@ where
                 );
                 debug!(worker.id = id, "starting background worker");
 
-                let span = tracing::info_span!("background_worker", worker.id = id);
+                let span = info_span!("background.worker", worker.id = id);
                 tokio::spawn(worker.run().instrument(span))
             })
             .collect();
@@ -154,7 +154,8 @@ where
         }
     }
 
-    /// Starts workers and returns once no due or running jobs remain in the selected queues.
+    /// Starts workers and returns once no pending, scheduled, or running jobs remain in the
+    /// selected queues.
     ///
     /// This is a shortcut for `start().wait_until_empty().await`, intended for tests. Enqueue all
     /// jobs before calling it, and do not enqueue from other tasks while it runs, because a job
@@ -167,13 +168,14 @@ where
 /// Number of jobs in each state, for the job types a runner claims.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct JobCounts {
-    /// Jobs a worker can claim now, including jobs whose lease expired.
+    /// Jobs a worker can claim now.
     pub pending: u64,
 
     /// Jobs waiting for their scheduled time, such as delayed jobs and jobs in retry backoff.
     pub scheduled: u64,
 
-    /// Jobs a worker is running.
+    /// Jobs a worker is running, including hung jobs whose `expected_finish_time` has passed and
+    /// that a worker can claim again.
     pub running: u64,
 
     /// Jobs that failed for good and stay in the table for inspection.
@@ -240,6 +242,8 @@ impl RunHandle {
                 Ok(status) if status.is_empty() => return self.shutdown().await,
                 Ok(_) => {}
                 Err(error) => {
+                    // The status error explains why we stopped. A join failure here would only
+                    // hide it.
                     _ = self.shutdown().await;
                     return Err(error);
                 }

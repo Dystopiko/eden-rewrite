@@ -4,33 +4,39 @@ use error_stack::{Report, ResultExt};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{BackgroundJob, job::compute_job_key};
+use self::sealed::Sealed;
+use crate::{BackgroundJob, job::assert_job_key};
 
-/// Builder for enqueueing a job with an operation ID or a delay.
+/// Builder for enqueueing a job with an operation ID or a scheduled time.
+///
+/// Get one from [`CanEnqueue::enqueue`]. To commit a job together with the record it acts on,
+/// call [`execute`](Self::execute) inside the transaction that inserts the record.
 ///
 /// # Example
 ///
 /// ```rust,no_run
-/// # use diesel::{Connection, PgConnection};
-/// # use eden_background_worker::{BackgroundJob, Enqueue};
+/// # use diesel_async::AsyncPgConnection;
+/// # use eden_background_worker::{BackgroundJob, CanEnqueue, enqueue::EnqueueJobError};
+/// # use eden_model::Timestamp;
 /// # use erased_report::ErasedReport;
+/// # use error_stack::Report;
 /// # use serde::{Deserialize, Serialize};
-/// # use std::time::Duration;
 /// # #[derive(Deserialize, Serialize)] struct ExpireChallenge;
 /// # impl BackgroundJob for ExpireChallenge {
 /// #     const TYPE: &str = "expire_challenge";
 /// #     type Context = ();
 /// #     async fn run(&self, _: ()) -> Result<(), ErasedReport> { Ok(()) }
 /// # }
-/// # fn example(conn: &mut PgConnection) -> Result<(), Box<dyn std::error::Error>> {
-/// conn.transaction::<_, Box<dyn std::error::Error>, _>(|conn| {
-///     // Insert the challenge row here, then schedule its expiration in the same transaction.
-///     Enqueue::new(&ExpireChallenge)
-///         .operation_id("challenge-42")
-///         .delay(Duration::from_secs(300))
-///         .execute(conn)?;
-///     Ok(())
-/// })?;
+/// # async fn example(conn: &mut AsyncPgConnection) -> Result<(), Report<EnqueueJobError>> {
+/// let five_minutes_from_now = Timestamp::from_secs(Timestamp::now().timestamp() + 300)
+///     .expect("five minutes from now should be a valid timestamp");
+///
+/// ExpireChallenge
+///     .enqueue()
+///     .operation_id("challenge-42")
+///     .run_at(five_minutes_from_now)
+///     .execute(conn)
+///     .await?;
 /// # Ok(()) }
 /// ```
 #[must_use = "this does not do anything unless it is executed"]
@@ -45,8 +51,8 @@ impl<'a, J: BackgroundJob> Enqueue<'a, J> {
     ///
     /// While a job with the same queue, job type, and operation ID is still in the table, whether
     /// pending, running, or failed, [`execute`](Self::execute) inserts nothing. Retrying the
-    /// request that enqueues the job therefore does not duplicate it. A job is deleted when it
-    /// succeeds, so its operation ID can be used again after that.
+    /// request that enqueues the job therefore does not duplicate it. Completed jobs stay in the
+    /// table as well, so an operation ID cannot be used again for the same queue and job type.
     pub fn operation_id(mut self, id: &'a str) -> Self {
         self.operation_id = Some(id);
         self
@@ -77,8 +83,9 @@ impl<'a, J: BackgroundJob> Enqueue<'a, J> {
         self,
         conn: &mut AsyncPgConnection,
     ) -> Result<Option<Uuid>, Report<EnqueueJobError>> {
-        // this line asserts that J's properties are in valid values.
-        compute_job_key(J::QUEUE, J::TYPE);
+        // Check here even though registration checks too, because the process that enqueues a
+        // job may never register it, and no runner could ever claim a job with an invalid name.
+        assert_job_key(J::QUEUE, J::TYPE);
 
         let payload = serde_json::to_value(self.job).change_context(EnqueueJobError::Serialize)?;
         NewBackgroundJob::builder()
@@ -100,11 +107,11 @@ impl<'a, J: BackgroundJob> Enqueue<'a, J> {
 /// It is implemented for every job type and cannot be implemented outside this crate.
 pub trait CanEnqueue: BackgroundJob + Sealed {
     /// Returns an [`Enqueue`] builder for this job. Call [`Enqueue::execute`] to insert it.
-    fn enqueue<'a>(&'a self) -> Enqueue<'a, Self>;
+    fn enqueue(&self) -> Enqueue<'_, Self>;
 }
 
 impl<J: BackgroundJob> CanEnqueue for J {
-    fn enqueue<'a>(&'a self) -> Enqueue<'a, Self> {
+    fn enqueue(&self) -> Enqueue<'_, Self> {
         Enqueue {
             job: self,
             operation_id: None,
@@ -118,7 +125,6 @@ impl<J: BackgroundJob> Sealed for J {}
 mod sealed {
     pub trait Sealed {}
 }
-use self::sealed::Sealed;
 
 /// Failure while enqueueing a background job.
 #[derive(Debug, Error)]

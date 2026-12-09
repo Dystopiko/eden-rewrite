@@ -38,8 +38,8 @@ pub(crate) use self::registry::JobFuture;
 pub trait BackgroundJob: DeserializeOwned + Serialize + Send + Sync + 'static {
     /// A name that uniquely identifies this job type within its queue.
     ///
-    /// It must be 1 to 64 bytes of lowercase ASCII letters, digits, and underscores. Registering,
-    /// enqueueing, or selecting a job with any other name panics.
+    /// It must be 1 to 64 bytes of lowercase ASCII letters, digits, and underscores. Registering
+    /// or enqueueing a job with any other name panics.
     const TYPE: &'static str;
 
     /// The logical queue that processes this job.
@@ -100,9 +100,14 @@ const MAX_NAME_LEN: usize = 64;
 ///
 /// Panics if `queue` or `job_type` is not a valid job name.
 pub(crate) fn compute_job_key(queue: &str, job_type: &str) -> String {
+    assert_job_key(queue, job_type);
+    format!("{queue}.{job_type}")
+}
+
+/// Panics if `queue` or `job_type` is not a valid job name.
+pub(crate) fn assert_job_key(queue: &str, job_type: &str) {
     assert_job_name("job queue", queue);
     assert_job_name("job type", job_type);
-    format!("{queue}.{job_type}")
 }
 
 /// Returns the delay before the retry that follows the failed attempt number `attempts`.
@@ -119,10 +124,6 @@ pub(crate) fn retries_exhausted(attempts: i32, max_retries: Option<u16>) -> bool
     max_retries.is_some_and(|max_retries| i64::from(attempts) > i64::from(max_retries))
 }
 
-fn is_valid_job_character(v: u8) -> bool {
-    v.is_ascii_lowercase() || v.is_ascii_digit() || v == b'_'
-}
-
 fn assert_job_name(label: &str, name: &str) {
     let valid = (!name.is_empty() && name.len() <= MAX_NAME_LEN)
         && name.bytes().all(is_valid_job_character);
@@ -132,6 +133,10 @@ fn assert_job_name(label: &str, name: &str) {
         "{label} {name:?} must be 1 to {MAX_NAME_LEN} bytes of \
         lowercase letters, digits, or underscores"
     );
+}
+
+fn is_valid_job_character(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
 }
 
 #[cfg(test)]

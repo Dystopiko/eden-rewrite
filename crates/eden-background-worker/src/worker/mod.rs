@@ -1,28 +1,30 @@
 //! Background-job execution.
 //!
-//! A [`JobWorker`] claims one due job at a time from PostgreSQL, resolves it through
+//! A [`JobWorker`] claims one due or hung job at a time from PostgreSQL, resolves it through
 //! [`JobRegistry`], executes it with timeout and panic isolation, then records the outcome.
 
+use diesel_async::{AsyncPgConnection, pooled_connection::deadpool::Object};
 use eden_database::PgPool;
 use eden_model::background::BackgroundJob as JobRow;
 use eden_signals::ShutdownSignal;
 use erased_report::ErasedReport;
 use error_stack::{Report, ResultExt};
-use futures_util::FutureExt;
-use std::{panic::AssertUnwindSafe, time::Duration};
+use std::time::Duration;
 use thiserror::Error;
-use tokio::time::timeout;
 use tracing::{Instrument, debug, error, info_span, warn};
 
+use self::execute::execute;
 use crate::{
     JobRegistry,
     job::{registry::JobDescriptor, retries_exhausted, retry_delay},
 };
 
+mod execute;
+
 /// Extra time added to the longest job timeout to get the length of a lease.
 ///
 /// It lets a job that runs until its timeout record its result before another worker reclaims it.
-pub(crate) const LEASE_GRACE: Duration = Duration::from_secs(30);
+const LEASE_GRACE: Duration = Duration::from_secs(30);
 
 /// Longest `last_error` stored for a failed attempt, in bytes.
 const MAX_ERROR_LEN: usize = 4096;
@@ -64,7 +66,6 @@ where
         shutdown: ShutdownSignal,
     ) -> Self {
         let lease = registry.max_timeout(&keys) + LEASE_GRACE;
-
         Self {
             context,
             keys,
@@ -94,12 +95,8 @@ where
 
     async fn claim(&self) -> Result<Option<JobRow>, Report<DatabaseError>> {
         let keys = self.keys.iter().map(String::as_str).collect::<Vec<_>>();
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .change_context(DatabaseError::Connect)?;
 
+        let mut conn = self.connect().await?;
         JobRow::claim_next(&mut conn, &keys, self.lease)
             .await
             .change_context(DatabaseError::Query)
@@ -130,6 +127,8 @@ where
     }
 
     async fn run_job(&self, job: &JobRow) -> Outcome {
+        // Build the key by hand, because `compute_job_key` panics on an invalid name, and a bad
+        // row should fail its job instead of crashing the worker.
         let key = format!("{}.{}", job.queue, job.job_type);
         let Some(descriptor) = self.registry.get(&key) else {
             error!("failing background job of an unregistered type");
@@ -162,7 +161,7 @@ where
                 debug!("background job completed");
                 Outcome::Complete
             }
-            Err(error) => failure_outcome(job.attempts, descriptor, &error),
+            Err(error) => decide_outcome(job.attempts, descriptor, &error),
         }
     }
 
@@ -183,12 +182,8 @@ where
         outcome: Outcome,
     ) -> Result<bool, Report<DatabaseError>> {
         let (id, attempts) = (job.id, job.attempts);
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .change_context(DatabaseError::Connect)?;
 
+        let mut conn = self.connect().await?;
         let result = match outcome {
             Outcome::Complete => JobRow::complete(&mut conn, id, attempts).await,
             Outcome::Retry { delay, error } => {
@@ -199,25 +194,18 @@ where
 
         result.change_context(DatabaseError::Query)
     }
+
+    async fn connect(&self) -> Result<Object<AsyncPgConnection>, Report<DatabaseError>> {
+        self.pool.get().await.change_context(DatabaseError::Connect)
+    }
 }
 
-/// Failure while querying the job table from a worker.
-#[derive(Debug, Error)]
-pub(crate) enum DatabaseError {
-    #[error("failed to get a database connection")]
-    Connect,
-
-    #[error("failed to query background jobs")]
-    Query,
-}
-
-fn failure_outcome<C>(
+fn decide_outcome<C>(
     attempts: i32,
     descriptor: &JobDescriptor<C>,
     error: &ErasedReport,
 ) -> Outcome {
     let message = truncate(format!("{error:?}"), MAX_ERROR_LEN);
-
     if retries_exhausted(attempts, descriptor.max_retries) {
         error!(?error, "background job exhausted its retries");
         Outcome::Fail { error: message }
@@ -230,44 +218,20 @@ fn failure_outcome<C>(
     }
 }
 
-async fn execute(
-    future: crate::job::JobFuture,
-    timeout_after: Duration,
-) -> Result<(), ErasedReport> {
-    match timeout(timeout_after, AssertUnwindSafe(future).catch_unwind()).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(payload)) => Err(panic_report(payload)),
-        Err(_) => Err(ErasedReport::new_from(JobTimedOut)),
-    }
-}
-
 fn truncate(mut message: String, max_len: usize) -> String {
-    if message.len() > max_len {
-        let end = (0..=max_len)
-            .rev()
-            .find(|&end| message.is_char_boundary(end))
-            .unwrap_or(0);
-        message.truncate(end);
-    }
+    let end = message.floor_char_boundary(max_len);
+    message.truncate(end);
     message
 }
 
+/// Failure while querying the job table from a worker.
 #[derive(Debug, Error)]
-#[error("background job timed out")]
-struct JobTimedOut;
+enum DatabaseError {
+    #[error("failed to get a database connection")]
+    Connect,
 
-#[derive(Debug, Error)]
-#[error("background job panicked")]
-struct JobPanicked;
-
-fn panic_report(payload: Box<dyn std::any::Any + Send + 'static>) -> ErasedReport {
-    let cause = payload
-        .downcast_ref::<&'static str>()
-        .map(ToString::to_string)
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "<unknown>".into());
-
-    ErasedReport::new_from(JobPanicked).attach(format!("panic cause: {cause}"))
+    #[error("failed to query background jobs")]
+    Query,
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::{BackgroundJob, job::compute_job_key};
 
-/// Maps job type names to their type-erased handlers.
+/// Maps each registered job type, keyed by its queue and type, to its type-erased handler.
 ///
 /// Jobs are added through chained [`register`](JobRegistry::register) calls. At runtime, workers
 /// look up the handler for each job they claim.
@@ -85,7 +85,7 @@ where
             .contains_key(&compute_job_key(J::QUEUE, J::TYPE))
     }
 
-    /// Lists every job type name that has been registered.
+    /// Lists the key of every registered job type, in the form `<queue>.<job_type>`.
     pub fn types(&self) -> impl Iterator<Item = &str> + '_ {
         self.descriptors.keys().map(String::as_str)
     }
@@ -97,14 +97,11 @@ where
             .descriptors
             .keys()
             .filter(|key| {
-                let Some(queues) = queues else {
-                    return true;
-                };
                 let (queue, _) = key.split_once('.').expect(
                     "registered keys should contain a queue and a type separated by one period",
                 );
 
-                queues.iter().any(|selected| selected == queue)
+                queues.is_none_or(|queues| queues.iter().any(|selected| selected == queue))
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -124,7 +121,7 @@ where
             .unwrap_or_default()
     }
 
-    /// Retrieves the [`JobDescriptor`] for the given job type name, if registered.
+    /// Retrieves the [`JobDescriptor`] for a key in the form `<queue>.<job_type>`, if registered.
     #[must_use]
     pub(crate) fn get(&self, job_key: &str) -> Option<&JobDescriptor<C>> {
         self.descriptors.get(job_key)
@@ -159,9 +156,9 @@ where
     where
         J: BackgroundJob<Context = C>,
     {
-        let decode: Arc<DecodeFn<C>> = Arc::new(|ctx, payload| {
+        let decode: Arc<DecodeFn<C>> = Arc::new(|context, payload| {
             let job: J = serde_json::from_value(payload)?;
-            Ok(Box::pin(async move { job.run(ctx).await }))
+            Ok(Box::pin(async move { job.run(context).await }))
         });
 
         Self {
