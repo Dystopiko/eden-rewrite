@@ -7,11 +7,10 @@ pub use self::registry::JobRegistry;
 
 pub(crate) use self::registry::JobFuture;
 
-/// A background job that is stored in PostgreSQL and executed by worker instances asynchronously.
+/// A background job stored in PostgreSQL and executed by worker instances asynchronously.
 ///
 /// Implementors define a unique [`TYPE`](BackgroundJob::TYPE) within a queue, execution behavior,
-/// timeout, and retry policy. Delivery is at least once, so [`run`](BackgroundJob::run) must be
-/// safe to call again for a job it already completed.
+/// timeout, and retry policy.
 ///
 /// # Example
 ///
@@ -36,13 +35,18 @@ pub(crate) use self::registry::JobFuture;
 /// }
 /// ```
 pub trait BackgroundJob: DeserializeOwned + Serialize + Send + Sync + 'static {
-    /// A name that uniquely identifies this job type within its queue.
+    /// An identifier that uniquely identifies this job type within its queue.
     ///
-    /// It must be 1 to 64 bytes of lowercase ASCII letters, digits, and underscores. Registering
-    /// or enqueueing a job with any other name panics.
+    /// The value of a job identifier must be the following:
+    /// 1. All characters have a count of 1 to 64
+    /// 2. All characters must be in lowercase ASCII letters, digits and underscores.
+    ///
+    /// If any of these is not met, registering or enqueueing a job will trigger a panic.
     const TYPE: &'static str;
 
-    /// The logical queue that processes this job.
+    /// A logical queue that allows a specific set of jobs to be executed in a given
+    /// time, to minimize the congestion of other jobs that may overhelm the worker
+    /// if it were to be a singular queue.
     ///
     /// It follows the same naming rules as [`BackgroundJob::TYPE`].
     const QUEUE: &'static str = DEFAULT_QUEUE;
@@ -55,7 +59,7 @@ pub trait BackgroundJob: DeserializeOwned + Serialize + Send + Sync + 'static {
     /// A timed-out attempt counts as a failure and is retried like one.
     const TIMEOUT: Duration = DEFAULT_TIMEOUT;
 
-    /// How many times a failing job can be retried before it is given up on.
+    /// How many times a failing job can be retried before it is given up.
     ///
     /// The job runs at most `MAX_RETRIES + 1` times. `None` disables the retry limit entirely.
     const MAX_RETRIES: Option<u16> = Some(DEFAULT_MAX_RETRIES);

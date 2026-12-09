@@ -9,7 +9,7 @@ use eden_model::background::BackgroundJob as JobRow;
 use eden_signals::ShutdownSignal;
 use erased_report::ErasedReport;
 use error_stack::{Report, ResultExt};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use thiserror::Error;
 use tracing::{Instrument, debug, error, info_span, warn};
 
@@ -21,9 +21,11 @@ use crate::{
 
 mod execute;
 
-/// Extra time added to the longest job timeout to get the length of a lease.
+/// Extra time added to the longest job timeout to
+/// get the length of a lease.
 ///
-/// It lets a job that runs until its timeout record its result before another worker reclaims it.
+/// It lets a job that runs until its timeout record
+/// its result before another worker reclaims it.
 const LEASE_GRACE: Duration = Duration::from_secs(30);
 
 /// Longest `last_error` stored for a failed attempt, in bytes.
@@ -31,13 +33,14 @@ const MAX_ERROR_LEN: usize = 4096;
 
 /// Executes registered jobs claimed from the job table.
 ///
-/// A worker handles jobs sequentially. Run several workers to add concurrency.
+/// A worker handles jobs sequentially. Run several workers
+/// to add concurrency.
 ///
-/// Shutdown stops the worker from claiming new jobs, but a job already being run finishes and
-/// records its result first.
+/// Shutdown stops the worker from claiming new jobs, but a
+/// job already being run finishes and records its result first.
 pub(crate) struct JobWorker<C> {
     context: C,
-    keys: Vec<String>,
+    keys: Arc<[String]>,
     lease: Duration,
     poll_interval: Duration,
     pool: PgPool,
@@ -61,7 +64,7 @@ where
         context: C,
         pool: PgPool,
         registry: JobRegistry<C>,
-        keys: Vec<String>,
+        keys: Arc<[String]>,
         poll_interval: Duration,
         shutdown: ShutdownSignal,
     ) -> Self {
@@ -242,6 +245,7 @@ mod tests {
     fn truncates_on_a_character_boundary() {
         assert_eq!(truncate("abcdef".into(), 3), "abc");
         assert_eq!(truncate("ab".into(), 3), "ab");
+
         // "é" takes two bytes, so cutting at byte 2 would split it.
         assert_eq!(truncate("aéb".into(), 2), "a");
     }

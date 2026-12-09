@@ -1,6 +1,7 @@
 use diesel_async::AsyncPgConnection;
 use eden_model::{Timestamp, background::NewBackgroundJob};
 use error_stack::{Report, ResultExt};
+use serde_json::to_value as to_json_value;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -9,8 +10,8 @@ use crate::{BackgroundJob, job::assert_job_key};
 
 /// Builder for enqueueing a job with an operation ID or a scheduled time.
 ///
-/// Get one from [`CanEnqueue::enqueue`]. To commit a job together with the record it acts on,
-/// call [`execute`](Self::execute) inside the transaction that inserts the record.
+/// You may enqueue a job with [`enqueue`](CanEnqueue::enqueue) in [`CanEnqueue`] trait
+/// and commit a job with [`execute`](Self::execute) inside the transaction.
 ///
 /// # Example
 ///
@@ -87,7 +88,10 @@ impl<'a, J: BackgroundJob> Enqueue<'a, J> {
         // job may never register it, and no runner could ever claim a job with an invalid name.
         assert_job_key(J::QUEUE, J::TYPE);
 
-        let payload = serde_json::to_value(self.job).change_context(EnqueueJobError::Serialize)?;
+        let payload = to_json_value(self.job)
+            .change_context(EnqueueJobError::Serialize)
+            .attach("payload may have invalid schema")?;
+
         NewBackgroundJob::builder()
             .queue(J::QUEUE)
             .job_type(J::TYPE)

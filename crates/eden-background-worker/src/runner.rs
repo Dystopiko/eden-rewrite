@@ -7,7 +7,7 @@ use eden_database::PgPool;
 use eden_model::background::{BackgroundJob as JobRow, QueueAggregates};
 use eden_signals::ShutdownSignal;
 use error_stack::{Report, ResultExt};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::task::JoinHandle;
 use tracing::{Instrument, debug, info_span};
@@ -18,13 +18,14 @@ const DEFAULT_WORKERS: usize = 1;
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STATUS_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Configures and starts a pool of background workers sharing one connection pool.
+/// Configures and starts a pool of background workers
+/// sharing one connection pool.
 ///
-/// The runner consumes every queue by default. Use [`Runner::queues`] to restrict it. Each
-/// registered job must use `C` as its [`BackgroundJob::Context`].
+/// The runner consumes every queue by default. Use [`Runner::queues`] to
+/// restrict it. Each registered job must use `C` as its [`BackgroundJob::Context`].
 ///
-/// The runner only claims job types that were registered with it. Jobs of other types stay in the
-/// table for a runner that knows them.
+/// The runner only claims job types that were registered with it. Jobs
+/// of other types stay in the table for a runner that knows them.
 #[must_use = "runners do not process jobs until they are started"]
 pub struct Runner<C> {
     context: C,
@@ -81,8 +82,8 @@ where
 
     /// Registers a job type that this runner can deserialize and execute.
     ///
-    /// Registration does not select the job's queue. Use [`Runner::queues`] when this runner
-    /// should consume only part of the registry.
+    /// Registration does not select the job's queue. Use [`Runner::queues`]
+    /// when this runner should consume only part of the registry.
     ///
     /// # Panics
     ///
@@ -109,12 +110,15 @@ where
 
     /// Spawns the worker pool.
     ///
-    /// Keep the returned [`RunHandle`] and shut it down explicitly, because dropping it detaches
-    /// the spawned tasks. Call this from within a Tokio runtime.
+    /// Keep the returned [`RunHandle`] and shut it down explicitly,
+    /// because dropping it detaches the spawned tasks.
+    ///
+    /// Call this from within a Tokio runtime.
     ///
     /// # Panics
     ///
-    /// Panics if a selected queue has no registered job type, because its jobs would never run.
+    /// Panics if a selected queue has no registered job type, because
+    /// its jobs would never run.
     pub fn start(self) -> RunHandle {
         if let Some(queues) = &self.queues {
             for queue in queues {
@@ -126,7 +130,8 @@ where
             }
         }
 
-        let keys = self.registry.keys(self.queues.as_deref());
+        // i prefer using Arc<...> over Vec<...> to reduce memory footprint
+        let keys: Arc<[String]> = Arc::from(self.registry.keys(self.queues.as_deref()));
         let shutdown = ShutdownSignal::new();
 
         let handles = (0..self.workers)
@@ -167,7 +172,7 @@ where
 
 /// Number of jobs in each state, for the job types a runner claims.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct JobCounts {
+pub struct JobAggregates {
     /// Jobs a worker can claim now.
     pub pending: u64,
 
@@ -182,7 +187,7 @@ pub struct JobCounts {
     pub failed: u64,
 }
 
-impl JobCounts {
+impl JobAggregates {
     /// Returns whether no job is pending, scheduled, or running.
     ///
     /// Failed jobs do not count, because no worker will pick them up again.
@@ -192,7 +197,7 @@ impl JobCounts {
     }
 }
 
-impl From<QueueAggregates> for JobCounts {
+impl From<QueueAggregates> for JobAggregates {
     fn from(counts: QueueAggregates) -> Self {
         Self {
             pending: counts.pending.cast_unsigned(),
@@ -210,7 +215,7 @@ impl From<QueueAggregates> for JobCounts {
 #[must_use = "dropping the handle detaches its running background workers"]
 pub struct RunHandle {
     handles: Vec<JoinHandle<()>>,
-    keys: Vec<String>,
+    keys: Arc<[String]>,
     pool: PgPool,
     shutdown: ShutdownSignal,
 }
@@ -218,32 +223,34 @@ pub struct RunHandle {
 impl RunHandle {
     /// Reads the current job counts from the database.
     ///
-    /// The counts cover exactly the job types this runner claims, as they were when the query ran.
-    pub async fn status(&self) -> Result<JobCounts, Report<RunnerError>> {
+    /// The counts cover exactly the job types this runner claims,
+    /// as they were when the query ran.
+    pub async fn status(&self) -> Result<JobAggregates, Report<RunnerError>> {
         let keys = self.keys.iter().map(String::as_str).collect::<Vec<_>>();
-        let mut conn = self.pool.get().await.change_context(RunnerError::Inspect)?;
 
+        let mut conn = self.pool.get().await.change_context(RunnerError::Inspect)?;
         JobRow::aggregates(&mut conn, &keys)
             .await
-            .map(JobCounts::from)
+            .map(JobAggregates::from)
             .change_context(RunnerError::Inspect)
     }
 
-    /// Waits until no job is pending, scheduled, or running, then gracefully stops all workers.
+    /// Waits until no job is pending, scheduled, or running,
+    /// then gracefully stops all workers.
     ///
-    /// This is intended for tests where nothing else enqueues jobs, because a job enqueued right
-    /// after the final status check is left unprocessed.
+    /// This is intended for tests where nothing else enqueues jobs,
+    /// because a job enqueued right after the final status check
+    /// is left unprocessed.
     pub async fn wait_until_empty(self) -> Result<(), Report<RunnerError>> {
         let mut interval = tokio::time::interval(STATUS_INTERVAL);
-
         loop {
             interval.tick().await;
             match self.status().await {
                 Ok(status) if status.is_empty() => return self.shutdown().await,
                 Ok(_) => {}
                 Err(error) => {
-                    // The status error explains why we stopped. A join failure here would only
-                    // hide it.
+                    // The status error explains why we stopped.
+                    // A join failure here would only hide it.
                     _ = self.shutdown().await;
                     return Err(error);
                 }
@@ -264,8 +271,9 @@ impl RunHandle {
         let mut failure = None;
         for handle in self.handles {
             if let Err(error) = handle.await {
-                failure
-                    .get_or_insert(Report::new(RunnerError::JoinWorker).attach(error.to_string()));
+                failure.get_or_insert_with(|| {
+                    Report::new(RunnerError::JoinWorker).attach(error.to_string())
+                });
             }
         }
 
@@ -302,13 +310,13 @@ mod tests {
 
     #[test]
     fn scheduled_jobs_keep_a_runner_busy_but_failed_jobs_do_not() {
-        let scheduled = JobCounts {
+        let scheduled = JobAggregates {
             scheduled: 1,
-            ..JobCounts::default()
+            ..JobAggregates::default()
         };
-        let failed = JobCounts {
+        let failed = JobAggregates {
             failed: 1,
-            ..JobCounts::default()
+            ..JobAggregates::default()
         };
 
         assert!(!scheduled.is_empty());

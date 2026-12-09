@@ -59,8 +59,8 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the same queue and job type were already registered, or if either is not a
-    /// valid job name.
+    /// Panics if the same queue and job type were already registered, or if
+    /// either is not a valid job name.
     pub fn register<J>(mut self) -> Self
     where
         J: BackgroundJob<Context = C>,
@@ -79,6 +79,11 @@ where
     }
 
     /// Checks whether a handler for job type `J` has been registered.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either `J::TYPE` or `J::QUEUE` does not follow its
+    /// naming conventions.
     #[must_use]
     pub fn contains<J: BackgroundJob<Context = C>>(&self) -> bool {
         self.descriptors
@@ -90,8 +95,8 @@ where
         self.descriptors.keys().map(String::as_str)
     }
 
-    /// Returns the keys of the registered job types that belong to one of `queues`, or all keys
-    /// when `queues` is `None`.
+    /// Returns the keys of the registered job types that belong to one
+    /// of `queues`, or all keys when `queues` is `None`.
     pub(crate) fn keys(&self, queues: Option<&[String]>) -> Vec<String> {
         let mut keys = self
             .descriptors
@@ -112,7 +117,8 @@ where
 
     /// Returns the longest timeout among the job types in `keys`.
     ///
-    /// Keys that are not registered are ignored. Returns zero if none of them is registered.
+    /// Keys that are not registered are ignored. Returns zero if
+    /// none of them is registered.
     pub(crate) fn max_timeout(&self, keys: &[String]) -> Duration {
         keys.iter()
             .filter_map(|key| self.descriptors.get(key))
@@ -121,7 +127,8 @@ where
             .unwrap_or_default()
     }
 
-    /// Retrieves the [`JobDescriptor`] for a key in the form `<queue>.<job_type>`, if registered.
+    /// Retrieves the [`JobDescriptor`] for a key in the form
+    /// `<queue>.<job_type>`, if registered.
     #[must_use]
     pub(crate) fn get(&self, job_key: &str) -> Option<&JobDescriptor<C>> {
         self.descriptors.get(job_key)
@@ -138,7 +145,8 @@ where
     }
 }
 
-/// Holds the execution closure and configuration for a single registered job type.
+/// Holds the execution closure and configuration for a single
+/// registered job type.
 #[derive(Clone)]
 pub(crate) struct JobDescriptor<C> {
     decode: Arc<DecodeFn<C>>,
