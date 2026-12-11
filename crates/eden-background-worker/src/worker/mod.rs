@@ -132,7 +132,7 @@ where
         // row should fail its job instead of crashing the worker.
         let key = format!("{}.{}", job.queue, job.job_type);
         let Some(descriptor) = self.registry.get(&key) else {
-            error!("failing background job of an unregistered type");
+            error!("background job got unregistered type");
             return Outcome::Fail {
                 error: format!("job type {key:?} is not registered"),
             };
@@ -141,7 +141,7 @@ where
         // Every claim counts as an attempt, so a job that keeps crashing its worker runs out of
         // retries even though no attempt ever recorded a result.
         if retries_exhausted(job.attempts.saturating_sub(1), descriptor.max_retries) {
-            error!("failing background job that exhausted its retries without a recorded result");
+            error!("background job exhausted its retries");
             return Outcome::Fail {
                 error: "exceeded its retries after abandoned attempts".into(),
             };
@@ -150,7 +150,7 @@ where
         let future = match descriptor.decode(self.context.clone(), job.payload.clone()) {
             Ok(future) => future,
             Err(error) => {
-                warn!(?error, "failing background job with an invalid payload");
+                warn!(?error, "background job got an invalid payload");
                 return Outcome::Fail {
                     error: format!("invalid payload: {error}"),
                 };
@@ -169,9 +169,7 @@ where
     async fn record(&self, job: &JobRow, outcome: Outcome) {
         match self.try_record(job, outcome).await {
             Ok(true) => {}
-            Ok(false) => {
-                warn!("dropping the result of a background job that another worker claimed");
-            }
+            Ok(false) => warn!("tried to claim job that is already claimed"),
             // The lease expires and the job is attempted again. Delivery is at least once.
             Err(error) => warn!(?error, "failed to record the result of a background job"),
         }
