@@ -58,6 +58,7 @@ use error_stack::ResultExt;
 use rand::RngExt;
 use tempfile::NamedTempFile;
 use thiserror::Error;
+use tokio::task::spawn_blocking;
 use tracing::{debug, instrument};
 use url::Url;
 
@@ -99,6 +100,14 @@ impl TestDatabase {
         test_db
     }
 
+    /// An asynchronous wrapper of [`TestDatabase::new`].
+    #[instrument]
+    pub async fn new_async() -> Self {
+        spawn_blocking(Self::new)
+            .await
+            .expect("test database generation failed")
+    }
+
     /// Creates an empty test schema without replaying the template DDL.
     ///
     /// # Panics
@@ -116,6 +125,14 @@ impl TestDatabase {
             .expect("failed to create empty test schema");
 
         test_db
+    }
+
+    /// An asynchronous wrapper of [`TestDatabase::empty`].
+    #[instrument]
+    pub async fn empty_async() -> Self {
+        spawn_blocking(Self::empty)
+            .await
+            .expect("test database generation failed")
     }
 
     /// Returns the connection URL for this test schema.

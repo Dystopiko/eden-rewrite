@@ -20,6 +20,7 @@ error-stack = { workspace = true }
 rand = { workspace = true }
 tempfile = "3.16.0"
 thiserror = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }

@@ -1,27 +1,19 @@
-//! Integration tests that run jobs through a real PostgreSQL database.
-//!
-//! Every test owns an isolated schema from `eden-test-harness`, so tests never see each other's
-//! jobs. Run them with `cargo xtask test eden-background-worker`.
-
-use diesel::{ExpressionMethods, QueryDsl};
-use diesel_async::{
-    AsyncPgConnection,
-    pooled_connection::{AsyncDieselConnectionManager, deadpool::Pool},
-};
+use diesel_async::AsyncPgConnection;
+use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+use diesel_async::pooled_connection::deadpool::{Object, Pool};
 use eden_background_worker::{BackgroundJob, CanEnqueue, Runner};
-use eden_database::{PgPool, enums::BackgroundJobStatus, schema::background_jobs};
-use eden_model::{Timestamp, background::BackgroundJob as JobRow};
+use eden_database::PgPool;
+use eden_database::enums::BackgroundJobStatus;
+use eden_model::Timestamp;
+use eden_model::background::BackgroundJob as Row;
 use eden_test_harness::database::TestDatabase;
 use erased_report::ErasedReport;
 use serde::{Deserialize, Serialize};
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -29,56 +21,100 @@ mod enqueue;
 mod failures;
 mod running;
 
-const TEST_TIMEOUT: Duration = Duration::from_secs(30);
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-/// Shared context that lets a test see which jobs ran, in what order, and how many at once.
-#[derive(Clone, Default)]
-struct Probe {
-    runs: Arc<AtomicUsize>,
-    order: Arc<Mutex<Vec<&'static str>>>,
-    in_flight: Arc<AtomicUsize>,
-    peak_in_flight: Arc<AtomicUsize>,
-}
-
-impl Probe {
-    /// Records one execution and returns how many ran before it.
-    fn record(&self) -> usize {
-        self.runs.fetch_add(1, Ordering::SeqCst)
-    }
-
-    fn record_named(&self, name: &'static str) {
-        self.order.lock().unwrap().push(name);
-        self.record();
-    }
-
-    fn runs(&self) -> usize {
-        self.runs.load(Ordering::SeqCst)
-    }
-
-    fn order(&self) -> Vec<&'static str> {
-        self.order.lock().unwrap().clone()
-    }
-}
-
-#[derive(Debug, Error)]
-#[error("job failed on purpose")]
-struct Boom;
-
 #[derive(Deserialize, Serialize)]
 struct Ping;
 
 impl BackgroundJob for Ping {
-    const TYPE: &str = "ping";
-    type Context = Probe;
+    const TYPE: &'static str = "ping";
+    type Context = Arc<Probe>;
 
-    async fn run(&self, context: Probe) -> Result<(), ErasedReport> {
-        context.record_named("ping");
+    async fn run(&self, probe: Arc<Probe>) -> Result<(), ErasedReport> {
+        probe.record_named_job(Self::TYPE).await;
         Ok(())
     }
 }
 
-fn pool(db: &TestDatabase) -> PgPool {
+pub struct Probe {
+    /// A test database pool.
+    pool: PgPool,
+
+    /// A number of jobs were ran throughout a test case.
+    ran_jobs: AtomicUsize,
+
+    /// A list of jobs that were executed during a test case in order. However,
+    /// this list may not be equal to `ran_jobs` in size, as some background
+    /// jobs are anonymized.
+    order: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl Probe {
+    /// Creates a referencing-count pointer that points to a fresh [`Probe`]
+    /// with no background job samples inserted.
+    #[must_use]
+    pub fn new(pool: PgPool) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            ran_jobs: AtomicUsize::new(0),
+            order: Arc::new(Mutex::default()),
+        })
+    }
+
+    /// Gets a number of possible anonymized jobs executed
+    /// by a background worker.
+    #[must_use]
+    pub fn recorded_jobs(&self) -> usize {
+        self.ran_jobs.load(Ordering::SeqCst)
+    }
+
+    /// Records one job being executed by a background worker.
+    pub fn record_job(&self) {
+        self.ran_jobs.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Records one named job being executed by a background worker.
+    pub async fn record_named_job(&self, name: &'static str) {
+        self.ran_jobs.fetch_add(1, Ordering::SeqCst);
+        self.order.lock().await.push(name);
+    }
+
+    /// Gets an asynchornous pooled [PostgreSQL connection] from the passed
+    /// database pool set by the [constructor].
+    ///
+    /// [PostgreSQL connection]: AsyncPgConnection
+    /// [constructor]: Self::new
+    pub async fn conn(&self) -> Object<AsyncPgConnection> {
+        let result = self.pool.get().await;
+        result.expect("could not get db connection from pool")
+    }
+
+    /// Gets a reference of list of jobs that were executed
+    /// during a test case in order.
+    ///
+    /// However, the returned result may not be equal to `ran_jobs`
+    /// in size, as some background jobs are anonymized and not recorded
+    /// via [`record_named_job`](Self::record_named_job).
+    pub async fn executed_jobs(&self) -> OwnedMutexGuard<Vec<&'static str>> {
+        self.order.clone().lock_owned().await
+    }
+}
+
+/// Creates a [`Runner`] from the provided [test probe].
+///
+/// [test probe]: Probe
+pub fn runner(probe: &Arc<Probe>) -> Runner<Arc<Probe>> {
+    Runner::new(probe.clone(), probe.pool.clone()).poll_interval(Duration::from_secs(10))
+}
+
+#[derive(Debug, Error)]
+#[error("job failed on purpose")]
+struct IntendedError;
+
+/// Creates a [`PgPool`] from a [test database] generated by
+/// Eden System's own test harness.
+///
+/// [test database]: TestDatabase
+#[must_use]
+pub fn pool(db: &TestDatabase) -> PgPool {
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(db.url());
     Pool::builder(manager)
         .max_size(8)
@@ -86,35 +122,45 @@ fn pool(db: &TestDatabase) -> PgPool {
         .expect("the test database pool should build")
 }
 
-fn runner(probe: &Probe, db: &TestDatabase) -> Runner<Probe> {
-    Runner::new(probe.clone(), pool(db)).poll_interval(POLL_INTERVAL)
-}
-
-async fn drain(runner: Runner<Probe>) {
-    timeout(TEST_TIMEOUT, runner.run_until_empty())
+/// Drains every scheduled job from the database.
+pub async fn drain(runner: Runner<Arc<Probe>>) {
+    timeout(Duration::from_secs(30), runner.run_until_empty())
         .await
         .expect("the queue should empty before the test timeout")
         .expect("the runner should finish cleanly");
 }
 
-async fn enqueue<J: BackgroundJob>(conn: &mut AsyncPgConnection, job: &J) -> Uuid {
-    job.enqueue()
+/// Syntax sugar of [`enqueue`] of enqueuing a job but it panics if there's something
+/// wrong when trying to enqueue a job.
+///
+/// [`enqueue`]: eden_background_worker::enqueue::Enqueue::execute
+pub async fn enqueue<J: BackgroundJob>(conn: &mut AsyncPgConnection, job: &J) -> Uuid {
+    let result = job
+        .enqueue()
         .execute(conn)
         .await
-        .unwrap()
-        .expect("the job should be inserted")
+        .expect("the job should be inserted");
+
+    result.expect("the job should be inserted")
 }
 
-async fn find(conn: &mut AsyncPgConnection, id: Uuid) -> JobRow {
-    JobRow::find(conn, id)
+/// Syntax sugar of [`find`], used to find a specific background job
+/// from the generated job UUID.
+///
+/// [`find`]: Row::find
+pub async fn find(conn: &mut AsyncPgConnection, id: Uuid) -> Row {
+    let result = Row::find(conn, id)
         .await
-        .unwrap()
-        .expect("the job should still be in the table")
+        .expect("should connect to the database");
+
+    result.expect("the job should still be in the table")
 }
 
 /// Pretends that a worker claimed the job `attempts` times and then died while running it.
-async fn abandon(conn: &mut AsyncPgConnection, id: Uuid, attempts: i32) {
+pub async fn abandon(conn: &mut AsyncPgConnection, id: Uuid, attempts: i32) {
+    use diesel::prelude::*;
     use diesel_async::RunQueryDsl;
+    use eden_database::schema::background_jobs;
 
     let expired = Timestamp::from_secs(Timestamp::now().timestamp() - 1).unwrap();
 
@@ -126,5 +172,5 @@ async fn abandon(conn: &mut AsyncPgConnection, id: Uuid, attempts: i32) {
         ))
         .execute(conn)
         .await
-        .unwrap();
+        .expect("failed to abandon specific job");
 }

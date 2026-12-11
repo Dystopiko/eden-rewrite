@@ -537,6 +537,7 @@ dependencies = [
 name = "eden-background-worker"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "diesel",
  "diesel-async",
  "eden-database",
@@ -618,6 +619,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "url",

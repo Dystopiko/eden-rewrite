@@ -97,10 +97,8 @@ where
     }
 
     async fn claim(&self) -> Result<Option<JobRow>, Report<DatabaseError>> {
-        let keys = self.keys.iter().map(String::as_str).collect::<Vec<_>>();
-
         let mut conn = self.connect().await?;
-        JobRow::claim_next(&mut conn, &keys, self.lease)
+        JobRow::claim_next(&mut conn, &self.keys, self.lease)
             .await
             .change_context(DatabaseError::Query)
     }

@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
 use diesel::{
     backend::Backend,
     deserialize::{self, FromSql, FromSqlRow},
@@ -89,6 +89,14 @@ impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let str = self.0.to_rfc3339_opts(SecondsFormat::Millis, true);
         fmt::Display::fmt(&str, f)
+    }
+}
+
+impl std::ops::Add<TimeDelta> for Timestamp {
+    type Output = Timestamp;
+
+    fn add(self, rhs: TimeDelta) -> Self::Output {
+        Self(self.0 + rhs)
     }
 }
 

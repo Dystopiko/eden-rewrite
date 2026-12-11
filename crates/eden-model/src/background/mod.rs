@@ -95,11 +95,14 @@ impl BackgroundJob {
     /// The claim marks the job running, increments `attempts`, and sets `expected_finish_time` to
     /// `timeout` from the database's current time. Rows locked by a concurrent claim are skipped,
     /// so two workers never claim the same job at once.
-    pub async fn claim_next(
+    pub async fn claim_next<S>(
         conn: &mut AsyncPgConnection,
-        keys: &[&str],
+        keys: &[S],
         timeout: Duration,
-    ) -> QueryResult<Option<Self>> {
+    ) -> QueryResult<Option<Self>>
+    where
+        S: AsRef<str>,
+    {
         let expected_finish_time = compute_run_at_from_now!(timeout.as_secs_f64());
         let next_job = diesel::alias!(background_jobs as next_job);
 
@@ -122,7 +125,7 @@ impl BackgroundJob {
             .field(background_jobs::queue)
             .concat(".")
             .concat(next_job.field(background_jobs::job_type))
-            .eq_any(keys.iter().copied());
+            .eq_any(keys.iter().map(AsRef::as_ref));
 
         let next_id = next_job
             .select(next_job.field(background_jobs::id))

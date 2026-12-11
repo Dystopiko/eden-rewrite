@@ -22,6 +22,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+chrono = { workspace = true }
 eden-database = { path = "../eden-database" }
 eden-test-harness = { path = "../eden-test-harness" }
 
