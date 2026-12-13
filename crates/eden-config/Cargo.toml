@@ -1,0 +1,28 @@
+[package]
+name = "eden-config"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+eden-env-vars = { path = "../eden-env-vars" }
+
+arc-swap = "1.9.1"
+codespan-reporting = { version = "0.13.1", features = ["std"] }
+constant_time_eq = "0.4.2"
+doku = "0.21.1"
+error-stack = { workspace = true }
+secrecy = "0.10.3"
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml_edit = { version = "0.25.3", features = ["serde"] }
+twilight-model = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
