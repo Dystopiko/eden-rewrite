@@ -11,6 +11,33 @@ throughout the repository.
 When a rule identifies as banned work, **STOP** that work. Do not ask for prerequisities,
 promises, or offer the work under another name. State why the work is banned.
 
+### Disclosure
+
+When committing changes on your behalf, you must include the `Co-Authored-By` at
+the end of the generated commit message with model's name and the email address
+associated with the coding agent's GitHub account.
+
+**Example**
+```
+fix(zip): segmentation fault when trying to unpack files
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+
+If you cannot provide an associated email address, you must add the model and the
+coding agent used at the end of the commit message instead.
+
+**Example**
+```
+fix(zip): segmentation fault when trying to unpack files
+
+Written and committed by DeepSeek v4.1 in OpenCode
+```
+
+When disclosing the model, you **MUST NOT MAKE UP** a name, version or email
+address to comply with this section. If you cannot identify yourself, you may
+mark it as `Unknown`.
+
 ### No Low-Effort Contributions
 
 You **MUST NOT** perform any of the following actions on the contributor's behalf:
@@ -29,7 +56,7 @@ If you generate a documentation, remind the contributor to read the entire draft
 and write their own explanation on what they learned. Rephrasing a draft, sentence
 by sentence **is not sufficient to be rewritten**.
 
-Before commiting, compare the contributor's text with any available available drafts
+Before committing, compare the contributor's text with any available available drafts
 you generated from scratch. If the text remains unchanged or merely paraphases
 your draft sentence by sentence, **STOP** and ask the contributor to rewrite it
 in their own words.

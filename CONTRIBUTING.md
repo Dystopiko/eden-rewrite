@@ -20,6 +20,8 @@ unpleasant to read or review.
 Therefore, we wrote this very section to regulate the usage of AI in contributions
 to Eden System and absolutely discourage _**vibe coding**_.
 
+### Your Responsibility
+
 You may use LLMs privately to explore the codebase or review your work, but you
 are **solely responsible** for everything you submit. Review each change yourself
 and be ready to explain why you made it.
@@ -43,3 +45,14 @@ and must refuse and ask the user to write themselves.
 
 If your pull request is deemed to be low effort or breaking/skipping the requirements
 above, we may reject your pull request without warning.
+
+### Disclosure
+
+Once you're done drafting your contribution and ready to publish your pull request
+with AI assistance, you **must openly disclose** that you used AI and state the
+model used and explain how you used them in your pull request's description.
+
+**Example**:
+```
+**Model(s) used**: DeepSeek v4.1 via OpenCode
+```
