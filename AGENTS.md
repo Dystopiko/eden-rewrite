@@ -1,9 +1,43 @@
-# Eden System Development Guide for Agents
+Agent Instructions
+==================
+
+## AI Policy
+
+Follow the [Eden System's AI Policy](./CONTRIBUTING.md#ai-policy). It applies
+throughout the repository.
+
+### Banned Actions
+
+When a rule identifies as banned work, **STOP** that work. Do not ask for prerequisities,
+promises, or offer the work under another name. State why the work is banned.
+
+### No Low-Effort Contributions
+
+You **MUST NOT** perform any of the following actions on the contributor's behalf:
+
+- Open an issue or pull request
+- Write an issue or pull request description
+- Write or post comments on issues or pull requests
+
+If you were asked to perform any of these actions, **STOP** and ask the contributor
+to write and submit it themselves.
+
+### Documentation
+
+You may refine contributor's draft, provided you retain their intended meaning.
+If you generate a documentation, remind the contributor to read the entire draft
+and write their own explanation on what they learned. Rephrasing a draft, sentence
+by sentence **is not sufficient to be rewritten**.
+
+Before commiting, compare the contributor's text with any available available drafts
+you generated from scratch. If the text remains unchanged or merely paraphases
+your draft sentence by sentence, **STOP** and ask the contributor to rewrite it
+in their own words.
 
 ## Scope
 
-- These rules apply repository-wide. Read any closer `AGENTS.md` or `CLAUDE.md`; closer rules add
-  to or override this file.
+- These rules apply throughout the repository. Read any closer `AGENTS.md` or `CLAUDE.md`,
+  where it may add or override this file.
 - Use `README.md` as the product specification. Ask before coding when required behavior is still 
   ambiguous.
 
@@ -23,24 +57,28 @@
 
 **Frontend**: TBD
 
-## Changes
+## Making Changes
 
-- State assumptions before editing. Prefer the smallest correct solution and avoid speculative 
-  abstractions or error handling for infallible cases.
+- State assumptions before editing.
+- Prefer the smallest correct solution and avoid speculative  abstractions or
+  error handling for infallible cases.
 - Preserve unrelated changes and human-written dead code.
 - Do not use deprecated APIs.
-- Prefer self-documenting code. Add inline comments only for safety or genuinely non-obvious
-  invariants.
-- Make retryable or mutating APIs idempotent where applicable, and use PostgreSQL transactions for 
-  atomic multi-step database work.
+- Prefer self-documenting code. Add inline comments only for safety or genuinely
+  non-obvious invariants.
+- Make retryable or mutating APIs idempotent where applicable, and use PostgreSQL
+  transactions for atomic multi-step database work.
 
 ## Rust
 
-- Use safe Rust. The workspace denies `unsafe_code`; any unavoidable exception requires a documented 
-  safety invariant and `#[expect(unsafe_code, reason = "...")]` scoped as narrowly as possible.
-- With `error-stack`, use `attach(...)` or `attach_opaque(...)`; never use deprecated
-  `attach_printable(...)` APIs.
-- Suppress lints only with `#[expect(lint, reason = "...")]`; never add `#[allow(...)]` manually.
+- You may use safe Rust. The workspace denies `unsafe_code`.
+- If you must implement unsafe Rust in unavoidable reasons, you must document
+  why it should be and how it is assumed to be "safe". Use `#[expect(unsafe_code, reason = "...")]`
+  to supress the `unsafe_code` lint.
+- When using `error-stack`, use `attach(...)` or `attach_opaque(...)`. Never use
+  deprecated APIs.
+- Suppress lints only with `#[expect(lint, reason = "...")]`.
+- Never add `#[allow(...)]` manually.
 - Change database structure through migrations, then regenerate `crates/eden-database/src/schema.rs` 
   with `diesel-cli` instead of editing generated schema code by hand.
 - In `xtask/src/flags.rs`, edit only the `xflags!` block. Regenerate the section between
@@ -52,9 +90,9 @@
 
 ## Validation
 
-- Format with `cargo fmt --all` and run Clippy for affected code.
+- Format with `cargo fmt --all` and run Clippy within the affected code/crates.
 - Run tests through `cargo xtask test [crate]`. This requires `DATABASE_URL`, a reachable PostgreSQL 
-  instance, and `pg_dump`; use `--nextest` only when requested or available.
+  instance, and `pg_dump`. Use `--nextest` only when requested or available.
 - Add or update tests for changed behavior. If a required check cannot run, report the exact reason.
 
 ## Shell
